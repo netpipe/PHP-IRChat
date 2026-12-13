@@ -4,6 +4,47 @@ session_start();
 define('DB_FILE', __DIR__ . '/chat.db');
 define('POLL_INTERVAL', 2000);
 
+// ---- privacy / limits config (tune to taste) --------------------------------
+define('MSG_MAX_LEN', 2000);          // longest message accepted
+define('RATE_WINDOW', 10);            // seconds
+define('RATE_MAX', 12);               // max messages per window per user
+define('RETENTION_DAYS', 30);         // messages older than this are pruned (0 = keep forever)
+define('RETENTION_MAX_PER_CHANNEL', 5000); // hard cap of newest messages kept per channel (0 = no cap)
+// Encryption key file. Kept as a .php so that if it is ever requested over the web it just exits and
+// leaks nothing. Put it outside the web root if your setup allows (change KEY_FILE below).
+define('KEY_FILE', __DIR__ . '/chat-irc-key.php');
+
+function chat_key() {
+    static $k = null;
+    if ($k !== null) return $k;
+    if (is_file(KEY_FILE)) {
+        $raw = file_get_contents(KEY_FILE);
+        if (preg_match('/KEY=([A-Za-z0-9+\/=]+)/', $raw, $m)) {
+            $d = base64_decode($m[1], true);
+            if ($d !== false && strlen($d) === SODIUM_CRYPTO_SECRETBOX_KEYBYTES) return $k = $d;
+        }
+    }
+    $k = sodium_crypto_secretbox_keygen();
+    @file_put_contents(KEY_FILE, "<?php http_response_code(404); exit; ?>\nKEY=" . base64_encode($k) . "\n", LOCK_EX);
+    @chmod(KEY_FILE, 0600);
+    return $k;
+}
+// Encrypt a message body for storage. Returns "e1:" + base64(nonce|ciphertext).
+function enc_body(string $plain): string {
+    $nonce = random_bytes(SODIUM_CRYPTO_SECRETBOX_NONCEBYTES);
+    return 'e1:' . base64_encode($nonce . sodium_crypto_secretbox($plain, $nonce, chat_key()));
+}
+// Decrypt a stored body. Plain (legacy, pre-encryption) rows are returned unchanged.
+function dec_body(?string $stored): string {
+    if ($stored === null) return '';
+    if (strncmp($stored, 'e1:', 3) !== 0) return $stored;   // legacy plaintext row
+    $raw = base64_decode(substr($stored, 3), true);
+    if ($raw === false || strlen($raw) < SODIUM_CRYPTO_SECRETBOX_NONCEBYTES + 1) return '';
+    $nonce = substr($raw, 0, SODIUM_CRYPTO_SECRETBOX_NONCEBYTES);
+    $pt = sodium_crypto_secretbox_open(substr($raw, SODIUM_CRYPTO_SECRETBOX_NONCEBYTES), $nonce, chat_key());
+    return $pt === false ? '' : $pt;
+}
+
 try {
     $db = new SQLite3(DB_FILE);
     $db->busyTimeout(5000);
@@ -15,6 +56,12 @@ try {
         color TEXT NOT NULL,
         last_active INTEGER NOT NULL
     )');
+    // columns added by the privacy/API update (safe to run repeatedly)
+    foreach ([['away','INTEGER DEFAULT 0'], ['token','TEXT'], ['rate_start','INTEGER DEFAULT 0'], ['rate_count','INTEGER DEFAULT 0']] as $col) {
+        $have = false; $ti = $db->query("PRAGMA table_info(users)");
+        while ($r = $ti->fetchArray(SQLITE3_ASSOC)) if ($r['name'] === $col[0]) { $have = true; break; }
+        if (!$have) $db->exec("ALTER TABLE users ADD COLUMN {$col[0]} {$col[1]}");
+    }
     
     $db->exec('CREATE TABLE IF NOT EXISTS channels (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -69,7 +116,7 @@ function generateColor($nick) {
 }
 
 function getCurrentUserId() {
-    return $_SESSION['user_id'] ?? null;
+    return apiUserId();
 }
 
 function getUser($userId) {
@@ -117,10 +164,39 @@ function addMessage($channelId, $fromUser, $toUser, $type, $content) {
     $stmt->bindValue(2, $fromUser, SQLITE3_INTEGER);
     $stmt->bindValue(3, $toUser, SQLITE3_INTEGER);
     $stmt->bindValue(4, $type, SQLITE3_TEXT);
-    $stmt->bindValue(5, $content, SQLITE3_TEXT);
+    $stmt->bindValue(5, enc_body($content), SQLITE3_TEXT);
     $stmt->bindValue(6, time(), SQLITE3_INTEGER);
     $stmt->execute();
     return $db->lastInsertRowID();
+}
+
+// Prune old messages for privacy, at most once a minute (cheap on every-2s polls).
+function pruneMessages() {
+    global $db;
+    static $ran = false; if ($ran) return; $ran = true;
+    $last = (int)@file_get_contents(DB_FILE . '.prune');
+    if (time() - $last < 60) return;
+    @file_put_contents(DB_FILE . '.prune', (string)time(), LOCK_EX);
+    if (RETENTION_DAYS > 0) {
+        $cutoff = time() - RETENTION_DAYS * 86400;
+        $st = $db->prepare('DELETE FROM messages WHERE timestamp < ?'); $st->bindValue(1, $cutoff, SQLITE3_INTEGER); $st->execute();
+    }
+    if (RETENTION_MAX_PER_CHANNEL > 0) {
+        $db->exec('DELETE FROM messages WHERE channel_id IS NOT NULL AND id NOT IN (
+            SELECT id FROM messages m2 WHERE m2.channel_id = messages.channel_id ORDER BY id DESC LIMIT ' . (int)RETENTION_MAX_PER_CHANNEL . ')');
+    }
+}
+
+// Identify the caller by API token (header/param) first, else the browser session.
+function apiUserId() {
+    global $db;
+    $tok = $_POST['token'] ?? ($_SERVER['HTTP_X_CHAT_TOKEN'] ?? '');
+    if ($tok !== '' && preg_match('/^[a-f0-9]{48}$/', $tok)) {
+        $st = $db->prepare('SELECT id FROM users WHERE token = ?'); $st->bindValue(1, $tok, SQLITE3_TEXT);
+        $r = $st->execute()->fetchArray(SQLITE3_ASSOC);
+        if ($r) return (int)$r['id'];
+    }
+    return $_SESSION['user_id'] ?? null;
 }
 function cleanupStaleUsers($db, $timeoutSeconds = 60) {
     $cutoff = time() - $timeoutSeconds;
@@ -193,6 +269,9 @@ switch ($action) {
         }
         
         $_SESSION['user_id'] = $userId;
+        $token = bin2hex(random_bytes(24));           // API token for the C++ / external IRC client
+        $st = $db->prepare('UPDATE users SET token = ? WHERE id = ?');
+        $st->bindValue(1, $token, SQLITE3_TEXT); $st->bindValue(2, $userId, SQLITE3_INTEGER); $st->execute();
         
         // Join lobby
         $lobby = getChannel('#lobby');
@@ -203,7 +282,7 @@ switch ($action) {
         $stmt->execute();
         
         systemMessage($lobby['id'], "$nick has joined #lobby");
-        respond(['success' => true, 'user_id' => $userId, 'nick' => $nick]);
+        respond(['success' => true, 'user_id' => $userId, 'nick' => $nick, 'token' => $token]);
         break;
     
     case 'logout':
@@ -226,8 +305,9 @@ switch ($action) {
         $userId = getCurrentUserId();
         if (!$userId) respond(['error' => 'Not logged in']);
         
-        // Clean up stale/timed-out users on every poll
+        // Clean up stale/timed-out users on every poll + prune old messages for privacy
         cleanupStaleUsers($db, 60);
+        pruneMessages();
         
         $user = getUser($userId);
         $db->exec("UPDATE users SET last_active = " . time() . " WHERE id = $userId");        
@@ -310,7 +390,7 @@ switch ($action) {
                 FROM messages m 
                 LEFT JOIN users u ON u.id = m.from_user 
                 LEFT JOIN users t ON t.id = m.to_user 
-                WHERE ((m.from_user = ? AND m.to_user = ?) OR (m.from_user = ? AND m.to_user = ?)) AND m.msg_type = "pm" AND m.id > ? 
+                WHERE ((m.from_user = ? AND m.to_user = ?) OR (m.from_user = ? AND m.to_user = ?)) AND m.msg_type IN ("pm","action") AND m.id > ? 
                 ORDER BY m.id ASC LIMIT 100');
             $stmt->bindValue(1, $userId, SQLITE3_INTEGER);
             $stmt->bindValue(2, $target['id'], SQLITE3_INTEGER);
@@ -320,7 +400,7 @@ switch ($action) {
             
             $result = $stmt->execute();
             $messages = [];
-            while ($row = $result->fetchArray(SQLITE3_ASSOC)) $messages[] = $row;
+            while ($row = $result->fetchArray(SQLITE3_ASSOC)) { $row['content'] = dec_body($row['content']); $messages[] = $row; }
             
             if (count($messages) > 0) {
                 $maxId = $messages[count($messages) - 1]['id'];
@@ -344,7 +424,7 @@ switch ($action) {
             
             $result = $stmt->execute();
             $messages = [];
-            while ($row = $result->fetchArray(SQLITE3_ASSOC)) $messages[] = $row;
+            while ($row = $result->fetchArray(SQLITE3_ASSOC)) { $row['content'] = dec_body($row['content']); $messages[] = $row; }
             respond(['messages' => $messages]);
         }
         break;
@@ -357,7 +437,7 @@ switch ($action) {
         $channel = getChannel($channelName);
         if (!$channel) respond(['error' => 'Channel not found']);
         
-        $stmt = $db->prepare('SELECT u.id, u.nick, u.color, cm.mode FROM users u JOIN channel_members cm ON cm.user_id = u.id WHERE cm.channel_id = ? ORDER BY u.nick');
+        $stmt = $db->prepare('SELECT u.id, u.nick, u.color, u.away, cm.mode FROM users u JOIN channel_members cm ON cm.user_id = u.id WHERE cm.channel_id = ? ORDER BY u.nick');
         $stmt->bindValue(1, $channel['id'], SQLITE3_INTEGER);
         $result = $stmt->execute();
         $users = [];
@@ -371,6 +451,14 @@ switch ($action) {
         
         $text = trim($_POST['text'] ?? '');
         if ($text === '') respond(['success' => true]);
+        if (mb_strlen($text) > MSG_MAX_LEN) respond(['error' => 'Message too long (max ' . MSG_MAX_LEN . ' chars)']);
+        $text = preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/u', '', $text);
+        $u = getUser($userId); $now = time();           // per-user flood control
+        $ws = (int)($u['rate_start'] ?? 0); $rc = (int)($u['rate_count'] ?? 0);
+        if ($now - $ws >= RATE_WINDOW) { $ws = $now; $rc = 0; }
+        if ($rc >= RATE_MAX) respond(['error' => 'You are sending too fast - slow down a moment.']);
+        $st = $db->prepare('UPDATE users SET rate_start = ?, rate_count = ? WHERE id = ?');
+        $st->bindValue(1, $ws, SQLITE3_INTEGER); $st->bindValue(2, $rc + 1, SQLITE3_INTEGER); $st->bindValue(3, $userId, SQLITE3_INTEGER); $st->execute();
         
         if (substr($text, 0, 1) === '/') {
             respond(handleCommand($userId, $text));
@@ -391,6 +479,28 @@ switch ($action) {
             respond(['success' => true]);
         }
         break;
+
+    case 'set_away':
+        $userId = getCurrentUserId();
+        if (!$userId) respond(['error' => 'Not logged in']);
+        $away = (int)($_POST['away'] ?? 0) ? 1 : 0;
+        $st = $db->prepare('UPDATE users SET away = ? WHERE id = ?');
+        $st->bindValue(1, $away, SQLITE3_INTEGER); $st->bindValue(2, $userId, SQLITE3_INTEGER); $st->execute();
+        respond(['success' => true, 'away' => $away]);
+        break;
+
+    case 'channel_time':
+        $userId = getCurrentUserId();
+        if (!$userId) respond(['error' => 'Not logged in']);
+        $channel = getChannel($_POST['channel'] ?? '');
+        if (!$channel) respond(['error' => 'Channel not found']);
+        $st = $db->prepare('SELECT MAX(id) AS last_id, MAX(timestamp) AS last_ts, COUNT(*) AS count FROM messages WHERE channel_id = ?');
+        $st->bindValue(1, $channel['id'], SQLITE3_INTEGER);
+        $r = $st->execute()->fetchArray(SQLITE3_ASSOC);
+        respond(['success' => true, 'channel' => $channel['name'],
+                 'last_id' => (int)($r['last_id'] ?? 0), 'last_ts' => (int)($r['last_ts'] ?? 0),
+                 'server_time' => time(), 'count' => (int)($r['count'] ?? 0)]);
+        break;
 }
 
 function handleCommand($userId, $text) {
@@ -400,6 +510,7 @@ function handleCommand($userId, $text) {
     $args = array_slice($parts, 1);
     $arg1 = $args[0] ?? '';
     $rest = implode(' ', array_slice($args, 1));
+    $allArgs = implode(' ', $args);   // the full text after the command (fixes /me, /topic, /quit dropping the first word)
     $user = getUser($userId);
     $activeChannel = $_SESSION['active_channel'] ?? '#lobby';
     
@@ -409,6 +520,7 @@ function handleCommand($userId, $text) {
             $name = strtolower($arg1);
             if (substr($name, 0, 1) !== '#') $name = '#' . $name;
             $channel = getChannel($name);
+            $justCreated = false;
             if (!$channel) {
                 $stmt = $db->prepare('INSERT INTO channels (name, topic, created_by, created_at) VALUES (?, "", ?, ?)');
                 $stmt->bindValue(1, $name, SQLITE3_TEXT);
@@ -416,15 +528,18 @@ function handleCommand($userId, $text) {
                 $stmt->bindValue(3, time(), SQLITE3_INTEGER);
                 $stmt->execute();
                 $channel = getChannel($name);
+                $justCreated = true;
                 systemMessage($channel['id'], "Channel $name created by " . $user['nick']);
             }
             if (!isMember($channel['id'], $userId)) {
-                $stmt = $db->prepare('INSERT INTO channel_members (channel_id, user_id, joined_at) VALUES (?, ?, ?)');
+                // the person who creates a channel becomes its operator (so /topic, /kick, /op work)
+                $stmt = $db->prepare('INSERT INTO channel_members (channel_id, user_id, mode, joined_at) VALUES (?, ?, ?, ?)');
                 $stmt->bindValue(1, $channel['id'], SQLITE3_INTEGER);
                 $stmt->bindValue(2, $userId, SQLITE3_INTEGER);
-                $stmt->bindValue(3, time(), SQLITE3_INTEGER);
+                $stmt->bindValue(3, $justCreated ? 'o' : '', SQLITE3_TEXT);
+                $stmt->bindValue(4, time(), SQLITE3_INTEGER);
                 $stmt->execute();
-                systemMessage($channel['id'], $user['nick'] . " has joined " . $channel['name']);
+                systemMessage($channel['id'], $user['nick'] . " has joined " . $channel['name'] . ($justCreated ? " (operator)" : ""));
             }
             $_SESSION['active_channel'] = $channel['name'];
             return ['success' => true, 'switch_channel' => $channel['name']];
@@ -479,13 +594,13 @@ function handleCommand($userId, $text) {
             if (strpos($activeChannel, '@pm_') === 0) return ['error' => 'No topic in PMs'];
             $channel = getChannel($activeChannel);
             if (!$channel) return ['error' => 'Not in a channel'];
-            if ($rest === '') return ['success' => true, 'topic' => $channel['topic']];
+            if ($allArgs === '') return ['success' => true, 'topic' => $channel['topic']];
             if (getMemberMode($channel['id'], $userId) !== 'o') return ['error' => 'Only operators can change topic'];
             $stmt = $db->prepare('UPDATE channels SET topic = ? WHERE id = ?');
-            $stmt->bindValue(1, $rest, SQLITE3_TEXT);
+            $stmt->bindValue(1, $allArgs, SQLITE3_TEXT);
             $stmt->bindValue(2, $channel['id'], SQLITE3_INTEGER);
             $stmt->execute();
-            systemMessage($channel['id'], $user['nick'] . " changed topic to: $rest");
+            systemMessage($channel['id'], $user['nick'] . " changed topic to: $allArgs");
             return ['success' => true];
         case 'kick':
             if (!$arg1) return ['error' => 'Usage: /kick user [reason]'];
@@ -518,10 +633,16 @@ function handleCommand($userId, $text) {
             systemMessage($channel['id'], $user['nick'] . " sets mode " . ($cmd[0] === 'd' ? '-' : '+') . ($cmd === 'op' || $cmd === 'deop' ? 'o' : 'v') . " on " . $target['nick']);
             return ['success' => true];
         case 'me':
-            if (!$rest) return ['error' => 'Usage: /me action'];
+            if ($allArgs === '') return ['error' => 'Usage: /me action'];
+            if (strpos($activeChannel, '@pm_') === 0) {
+                $target = getUserByNick(substr($activeChannel, 4));
+                if (!$target) return ['error' => 'User not found'];
+                addMessage(null, $userId, $target['id'], 'action', $allArgs);
+                return ['success' => true];
+            }
             $channel = getChannel($activeChannel);
             if (!$channel) return ['error' => 'Not in a channel'];
-            addMessage($channel['id'], $userId, null, 'action', $rest);
+            addMessage($channel['id'], $userId, null, 'action', $allArgs);
             return ['success' => true];
         case 'list':
             $result = $db->query('SELECT name, topic FROM channels ORDER BY name');
@@ -541,7 +662,7 @@ function handleCommand($userId, $text) {
             }
             return ['success' => true, 'list' => $lines];
         case 'quit':
-            $reason = $rest ?: 'Client quit';
+            $reason = $allArgs !== '' ? $allArgs : 'Client quit';
             $stmt = $db->prepare('SELECT channel_id FROM channel_members WHERE user_id = ?');
             $stmt->bindValue(1, $userId, SQLITE3_INTEGER);
             $result = $stmt->execute();
@@ -669,6 +790,9 @@ function handleCommand($userId, $text) {
         let unreadPms = {};
         let channelLastIds = {};
         let pmLastIds = {};
+        let fetchBusy = false;      // prevents overlapping message fetches (the cause of double-posts)
+        let sending = false;        // prevents a double-send if Enter is hit twice quickly
+        let viewEpoch = 0;          // bumped on every channel/PM switch so stale fetches are discarded
         
         async function apiRequest(action, data = {}) {
             const formData = new FormData();
@@ -800,6 +924,7 @@ function handleCommand($userId, $text) {
         }
         
         async function setActiveChannel(channelName) {
+            viewEpoch++;
             activeChannel = channelName;
             document.getElementById('messages-container').innerHTML = '';
             
@@ -853,7 +978,9 @@ function handleCommand($userId, $text) {
                         const item = document.createElement('div');
                         item.className = 'user-item';
                         const prefix = user.mode === 'o' ? '@' : (user.mode === 'v' ? '+' : '');
-                        item.innerHTML = `<span class="user-prefix">${prefix}</span><span style="color: ${user.color}">${escapeHtml(user.nick)}</span>`;
+                        const away = user.away == 1 ? ' <span style="color:#888;font-style:italic">(away)</span>' : '';
+                        if (user.away == 1) item.style.opacity = '0.55';
+                        item.innerHTML = `<span class="user-prefix">${prefix}</span><span style="color: ${user.color}">${escapeHtml(user.nick)}</span>${away}`;
                         item.addEventListener('click', () => {
                             document.getElementById('message-input').value = '/msg ' + user.nick + ' ';
                             document.getElementById('message-input').focus();
@@ -881,22 +1008,25 @@ function handleCommand($userId, $text) {
         }
         
         async function fetchActiveMessages() {
-            const sinceId = activeChannel.startsWith('@pm_') 
-                ? (pmLastIds[activeChannel.substring(4)] || 0)
-                : (channelLastIds[activeChannel] || 0);
-                
-            const result = await apiRequest('messages', { channel: activeChannel, since: sinceId });
-            if (!result.error && result.messages.length > 0) {
-                const container = document.getElementById('messages-container');
-                result.messages.forEach(msg => container.appendChild(renderMessage(msg)));
-                container.scrollTop = container.scrollHeight;
-                const lastId = result.messages[result.messages.length - 1].id;
-                if (activeChannel.startsWith('@pm_')) {
-                    pmLastIds[activeChannel.substring(4)] = lastId;
-                } else {
-                    channelLastIds[activeChannel] = lastId;
+            if (fetchBusy) return;
+            fetchBusy = true;
+            const chan = activeChannel, epoch = viewEpoch;
+            try {
+                const sinceId = chan.startsWith('@pm_')
+                    ? (pmLastIds[chan.substring(4)] || 0)
+                    : (channelLastIds[chan] || 0);
+                const result = await apiRequest('messages', { channel: chan, since: sinceId });
+                if (epoch !== viewEpoch || chan !== activeChannel) return;
+                if (!result.error && result.messages.length > 0) {
+                    const container = document.getElementById('messages-container');
+                    const atBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 40;
+                    result.messages.forEach(msg => container.appendChild(renderMessage(msg)));
+                    if (atBottom) container.scrollTop = container.scrollHeight;
+                    const lastId = result.messages[result.messages.length - 1].id;
+                    if (chan.startsWith('@pm_')) pmLastIds[chan.substring(4)] = lastId;
+                    else channelLastIds[chan] = lastId;
                 }
-            }
+            } finally { fetchBusy = false; }
         }
         
         function renderMessage(msg) {
@@ -929,13 +1059,16 @@ function handleCommand($userId, $text) {
         
         document.getElementById('message-input').addEventListener('keypress', async (e) => {
             if (e.key === 'Enter') {
+                if (sending) return;
                 const input = document.getElementById('message-input');
                 const text = input.value.trim();
-                input.value = '';
-                if (!text) return;
-                
-                const result = await apiRequest('send', { text });
+                if (!text) { input.value = ''; return; }
+                sending = true; input.value = '';
+                let result;
+                try { result = await apiRequest('send', { text }); }
+                finally { sending = false; input.focus(); }
                 if (result.error) {
+                    input.value = text;
                     const container = document.getElementById('messages-container');
                     const div = document.createElement('div');
                     div.className = 'message message-system';
