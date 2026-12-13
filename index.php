@@ -75,6 +75,9 @@ try {
     $have = false; $ti = $db->query("PRAGMA table_info(channels)");
     while ($r = $ti->fetchArray(SQLITE3_ASSOC)) if ($r['name'] === 'registered') { $have = true; break; }
     if (!$have) $db->exec("ALTER TABLE channels ADD COLUMN registered INTEGER DEFAULT 0");
+    $have = false; $ti = $db->query("PRAGMA table_info(channels)");
+    while ($r = $ti->fetchArray(SQLITE3_ASSOC)) if ($r['name'] === 'pass_hash') { $have = true; break; }
+    if (!$have) $db->exec("ALTER TABLE channels ADD COLUMN pass_hash TEXT DEFAULT ''");
     
     $db->exec('CREATE TABLE IF NOT EXISTS channel_members (
         channel_id INTEGER NOT NULL,
@@ -674,9 +677,26 @@ function handleCommand($userId, $text) {
             $channel = getChannel($activeChannel);
             if (!$channel) return ['error' => 'Not in a channel'];
             if (getMemberMode($channel['id'], $userId) !== 'o') return ['error' => 'Only operators can register a channel'];
-            if ($channel['registered']) return ['error' => $channel['name'] . ' is already registered'];
-            $db->exec('UPDATE channels SET registered = 1 WHERE id = ' . (int)$channel['id']);
-            systemMessage($channel['id'], $channel['name'] . ' was registered by ' . $user['nick'] . ' - it will persist even when empty');
+            $pass = $allArgs;
+            if ($pass === '') return ['error' => 'Usage: /register <password>  (the password reclaims op later if all ops leave)'];
+            $hash = password_hash($pass, PASSWORD_DEFAULT);
+            $st = $db->prepare('UPDATE channels SET registered = 1, pass_hash = ? WHERE id = ?');
+            $st->bindValue(1, $hash, SQLITE3_TEXT); $st->bindValue(2, $channel['id'], SQLITE3_INTEGER); $st->execute();
+            $wasReg = $channel['registered'];
+            systemMessage($channel['id'], $channel['name'] . ($wasReg ? ' password updated by ' : ' was registered by ') . $user['nick']
+                . ($wasReg ? '' : ' - it will persist even when empty. Keep the password: /identify <password> reclaims op.'));
+            return ['success' => true];
+        case 'identify':
+            // reclaim operator in a registered channel with its password - works even when no ops are present
+            if (strpos($activeChannel, '@pm_') === 0) return ['error' => 'No channels in PMs'];
+            $channel = getChannel($activeChannel);
+            if (!$channel) return ['error' => 'Not in a channel'];
+            if (!$channel['registered'] || $channel['pass_hash'] === '') return ['error' => 'This channel has no registration password'];
+            if (!isMember($channel['id'], $userId)) return ['error' => 'Join the channel first, then /identify'];
+            if (!password_verify($allArgs, $channel['pass_hash'])) return ['error' => 'Wrong password'];
+            $st = $db->prepare('UPDATE channel_members SET mode = ? WHERE channel_id = ? AND user_id = ?');
+            $st->bindValue(1, 'o', SQLITE3_TEXT); $st->bindValue(2, $channel['id'], SQLITE3_INTEGER); $st->bindValue(3, $userId, SQLITE3_INTEGER); $st->execute();
+            systemMessage($channel['id'], $user['nick'] . ' identified with the channel password and is now an operator');
             return ['success' => true];
         case 'drop':
             if (strpos($activeChannel, '@pm_') === 0) return ['error' => 'No channels in PMs'];
@@ -685,7 +705,7 @@ function handleCommand($userId, $text) {
             if ($channel['name'] === '#lobby') return ['error' => 'Cannot drop #lobby'];
             if (getMemberMode($channel['id'], $userId) !== 'o') return ['error' => 'Only operators can drop a channel'];
             if (!$channel['registered']) return ['error' => $channel['name'] . ' is not registered'];
-            $db->exec('UPDATE channels SET registered = 0 WHERE id = ' . (int)$channel['id']);
+            $db->exec("UPDATE channels SET registered = 0, pass_hash = '' WHERE id = " . (int)$channel['id']);
             systemMessage($channel['id'], $channel['name'] . ' was unregistered by ' . $user['nick'] . ' - it will be removed once empty');
             return ['success' => true];
         case 'me':
@@ -737,7 +757,8 @@ function handleCommand($userId, $text) {
                 '/nick newname        - Change nickname',
                 '/msg user message    - Private message (opens new tab)',
                 '/topic [new topic]   - Change topic (ops only)',
-                '/register            - Keep this channel when empty (ops only)',
+                '/register <pass>     - Register + set recovery password (ops only)',
+                '/identify <pass>     - Reclaim op in a registered channel',
                 '/drop                - Unregister this channel (ops only)',
                 '/kick user [reason]  - Kick user (ops only)',
                 '/op user             - Grant op (ops only)',
