@@ -15,6 +15,7 @@
 #include <QDateTime>
 #include <QScrollBar>
 #include <QSettings>
+#include <QScopedValueRollback>
 
 MainWindow::MainWindow(QWidget *parent) : QWidget(parent), api(this) {
     setWindowTitle("EVOTE Chat (Qt)");
@@ -69,11 +70,11 @@ void MainWindow::buildChat() {
     v->addLayout(top);
 
     QSplitter *split = new QSplitter(Qt::Horizontal);
-    channelList = new QListWidget; channelList->setMaximumWidth(200);
+    channelList = new QListWidget; channelList->setObjectName("channelList"); channelList->setMaximumWidth(200);
     messageView = new QTextEdit; messageView->setReadOnly(true);
     messageView->setObjectName("messageView");
     messageView->setStyleSheet("font-family:monospace");
-    userList = new QListWidget; userList->setMaximumWidth(170);
+    userList = new QListWidget; userList->setObjectName("userList"); userList->setMaximumWidth(170);
     split->addWidget(channelList); split->addWidget(messageView); split->addWidget(userList);
     split->setStretchFactor(1, 1);
     v->addWidget(split, 1);
@@ -91,6 +92,7 @@ void MainWindow::buildChat() {
     connect(sendBtn, &QPushButton::clicked, this, &MainWindow::onSend);
     connect(input, &QLineEdit::returnPressed, this, &MainWindow::onSend);
     connect(channelList, &QListWidget::itemClicked, this, &MainWindow::onChannelClicked);
+    connect(userList, &QListWidget::itemDoubleClicked, this, &MainWindow::onUserDoubleClicked);
     connect(awayBox, &QCheckBox::toggled, this, &MainWindow::onAwayToggled);
     connect(disc, &QPushButton::clicked, this, &MainWindow::doDisconnect);
     stack->addWidget(page);
@@ -124,21 +126,36 @@ void MainWindow::doDisconnect() {
 void MainWindow::refreshChannels() {
     QJsonObject st = api.state();
     if (st.contains("error")) { setStatus(st.value("error").toString()); return; }
-    channelList->clear();
-    for (const QJsonValue &c : st.value("channels").toArray()) {
-        channelList->addItem(c.toObject().value("name").toString());
-    }
-    // PM tabs with unread counts
+    // unread counts per PM nick (the server only lists PMs that have unread messages)
+    QMap<QString, int> unread;
     for (const QJsonValue &p : st.value("unread_pms").toArray()) {
         QJsonObject pm = p.toObject();
-        int cnt = pm.value("cnt").toInt();
-        channelList->addItem(QString("@%1%2").arg(pm.value("nick").toString()).arg(cnt > 0 ? QString(" (%1)").arg(cnt) : QString()));
+        unread[pm.value("nick").toString()] = pm.value("cnt").toInt();
+        pmTabs.insert(pm.value("nick").toString());   // a new PM opens a tab and keeps it
     }
+    channelList->blockSignals(true);
+    channelList->clear();
+    for (const QJsonValue &c : st.value("channels").toArray())
+        channelList->addItem(c.toObject().value("name").toString());
+    // every open PM tab stays listed, read or not, with an unread badge when there is one
+    QStringList nicks = pmTabs.values(); nicks.sort();
+    for (const QString &nick : nicks) {
+        int cnt = unread.value(nick, 0);
+        channelList->addItem(QString("@%1%2").arg(nick).arg(cnt > 0 ? QString(" (%1)").arg(cnt) : QString()));
+    }
+    // keep the current conversation highlighted after the rebuild
+    QString want = active.startsWith("@pm_") ? ("@" + active.mid(4)) : active;
+    for (int i = 0; i < channelList->count(); ++i) {
+        QString t = channelList->item(i)->text();
+        if (t == want || t.startsWith(want + " ")) { channelList->setCurrentRow(i); break; }
+    }
+    channelList->blockSignals(false);
 }
 
 void MainWindow::switchTo(const QString &channel) {
     active = channel;
-    titleLabel->setText(channel);
+    if (channel.startsWith("@pm_")) pmTabs.insert(channel.mid(4));
+    titleLabel->setText(channel.startsWith("@pm_") ? ("Private chat with " + channel.mid(4)) : channel);
     messageView->clear();
     userList->clear();
     api.setActive(channel);
@@ -180,26 +197,27 @@ void MainWindow::appendMessages(const QJsonArray &msgs) {
     messageView->verticalScrollBar()->setValue(messageView->verticalScrollBar()->maximum());
 }
 
+void MainWindow::fetchActive() {
+    // for a channel, check channel_time first (cheap) and only pull messages when there is something
+    // new; for a PM there is no channel_time, so fetch directly since the last id we have.
+    if (!active.startsWith("@")) {
+        QJsonObject ct = api.channelTime(active);
+        if (ct.contains("error") || ct.value("last_id").toVariant().toLongLong() <= lastId.value(active, 0)) return;
+    }
+    QJsonObject m = api.messages(active, lastId.value(active, 0));
+    if (!m.contains("error")) appendMessages(m.value("messages").toArray());
+}
+
 void MainWindow::doPoll() {
     if (polling) return;
-    polling = true;
-    // only fetch when channel_time says there's something new (cheap keepalive)
-    bool isPm = active.startsWith("@");
-    if (!isPm) {
-        QJsonObject ct = api.channelTime(active);
-        if (!ct.contains("error") && ct.value("last_id").toVariant().toLongLong() > lastId.value(active, 0)) {
-            QJsonObject m = api.messages(active, lastId.value(active, 0));
-            if (!m.contains("error")) appendMessages(m.value("messages").toArray());
-        }
-    } else {
-        QJsonObject m = api.messages(active, lastId.value(active, 0));
-        if (!m.contains("error")) appendMessages(m.value("messages").toArray());
-    }
+    QScopedValueRollback<bool> guard(polling, true);
+    fetchActive();
     refreshChannels();
-    polling = false;
 }
 
 void MainWindow::onSend() {
+    if (polling) return;                      // don't re-enter while a blocking API call is running
+    QScopedValueRollback<bool> guard(polling, true);
     QString text = input->text();
     if (text.trimmed().isEmpty()) { input->clear(); return; }
     input->clear();
@@ -211,10 +229,25 @@ void MainWindow::onSend() {
             messageView->append("<span style='color:#2c7'>" + l.toString().toHtmlEscaped() + "</span>");
     }
     if (r.contains("switch_channel")) { refreshChannels(); switchTo(r.value("switch_channel").toString()); return; }
-    doPoll();                               // pick up our own message immediately
+    fetchActive();                          // pick up our own message immediately
+}
+
+void MainWindow::onUserDoubleClicked() {
+    if (polling) return;                      // don't re-enter while a blocking API call is running
+    QScopedValueRollback<bool> guard(polling, true);
+    if (!userList->currentItem()) return;
+    QString t = userList->currentItem()->text();
+    while (t.startsWith("@") || t.startsWith("+")) t = t.mid(1);   // strip op/voice prefix
+    QString nick = t.section(" (", 0, 0).trimmed();                // drop " (away)"
+    if (nick.isEmpty() || nick == api.nick()) return;              // not yourself
+    pmTabs.insert(nick);
+    refreshChannels();
+    switchTo("@pm_" + nick);
 }
 
 void MainWindow::onChannelClicked() {
+    if (polling) return;                      // don't re-enter while a blocking API call is running
+    QScopedValueRollback<bool> guard(polling, true);
     QString name = channelList->currentItem()->text();
     if (name.startsWith("@")) {              // PM item "@nick (n)" -> "@pm_nick"
         QString nick = name.mid(1).section(' ', 0, 0);
@@ -225,6 +258,8 @@ void MainWindow::onChannelClicked() {
 }
 
 void MainWindow::onAwayToggled(bool on) {
+    if (polling) return;
+    QScopedValueRollback<bool> guard(polling, true);
     QJsonObject r = api.setAway(on);
     setStatus(r.contains("error") ? r.value("error").toString() : (on ? "You are marked away." : ""));
 }
