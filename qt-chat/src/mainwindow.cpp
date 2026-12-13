@@ -1,4 +1,12 @@
 #include "mainwindow.h"
+#include "ui_mainwindow.h"
+#include <QApplication>
+#include <QFile>
+#include <QFileDialog>
+#include <QRegExp>
+#include <QComboBox>
+#include <QDir>
+#include <QFileInfo>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QFormLayout>
@@ -17,85 +25,109 @@
 #include <QSettings>
 #include <QScopedValueRollback>
 
-MainWindow::MainWindow(QWidget *parent) : QWidget(parent), api(this) {
-    setWindowTitle("EVOTE Chat (Qt)");
-    stack = new QStackedWidget;
-    QVBoxLayout *root = new QVBoxLayout(this);
-    root->setContentsMargins(0, 0, 0, 0);
-    root->addWidget(stack);
-    buildLogin();
-    buildChat();
-    stack->setCurrentIndex(0);
-    resize(900, 620);
-}
+MainWindow::MainWindow(QWidget *parent) : QWidget(parent), ui(new Ui::MainWindow), api(this) {
+    ui->setupUi(this);
+    // shortcuts so the rest of the code reads the same as before
+    stack = ui->stack;
+    serverEdit = ui->serverEdit; nickEdit = ui->nickEdit; autojoinEdit = ui->autojoinEdit; loginError = ui->loginError;
+    channelList = ui->channelList; userList = ui->userList; messageView = ui->messageView;
+    input = ui->input; titleLabel = ui->titleLabel; statusLabel = ui->statusLabel; awayBox = ui->awayBox;
+    ui->splitter->setStretchFactor(1, 1);
+    ui->splitter->setSizes({170, 560, 170});   // no empty gap next to the side lists
 
-void MainWindow::buildLogin() {
-    QWidget *page = new QWidget;
-    QVBoxLayout *v = new QVBoxLayout(page);
-    v->addStretch(1);
-    QWidget *box = new QWidget; box->setMaximumWidth(460);
-    QFormLayout *f = new QFormLayout(box);
     QSettings s;
-    serverEdit = new QLineEdit(s.value("server", "http://127.0.0.1:8000/index.php").toString());
-    serverEdit->setObjectName("serverEdit");
-    serverEdit->setPlaceholderText("http://your-site/chat/index.php");
-    nickEdit = new QLineEdit(s.value("nick").toString());
-    nickEdit->setObjectName("nickEdit");
-    nickEdit->setPlaceholderText("your nickname");
-    f->addRow("Server URL:", serverEdit);
-    f->addRow("Nickname:", nickEdit);
-    QPushButton *connectBtn = new QPushButton("Connect");
-    connectBtn->setObjectName("connectBtn");
-    f->addRow(connectBtn);
-    loginError = new QLabel; loginError->setStyleSheet("color:#c0392b"); loginError->setWordWrap(true);
-    f->addRow(loginError);
-    f->addRow(new QLabel("Connects to a PHP-IRChat server through its HTTP API."));
-    QHBoxLayout *center = new QHBoxLayout; center->addStretch(1); center->addWidget(box); center->addStretch(1);
-    v->addLayout(center);
-    v->addStretch(2);
-    connect(connectBtn, &QPushButton::clicked, this, &MainWindow::doConnect);
-    connect(nickEdit, &QLineEdit::returnPressed, this, &MainWindow::doConnect);
-    stack->addWidget(page);
+    serverEdit->setText(s.value("server", "http://127.0.0.1:8000/index.php").toString());
+    nickEdit->setText(s.value("nick").toString());
+    autojoinEdit->setText(s.value("autojoin").toString());
+
+    scanThemes();
+    setupConnections();
+    stack->setCurrentIndex(0);
 }
 
-void MainWindow::buildChat() {
-    QWidget *page = new QWidget;
-    QVBoxLayout *v = new QVBoxLayout(page);
+MainWindow::~MainWindow() { delete ui; }
 
-    QHBoxLayout *top = new QHBoxLayout;
-    titleLabel = new QLabel("#lobby"); titleLabel->setStyleSheet("font-weight:bold; font-size:15px");
-    awayBox = new QCheckBox("Away");
-    QPushButton *disc = new QPushButton("Disconnect");
-    top->addWidget(titleLabel, 1); top->addWidget(awayBox); top->addWidget(disc);
-    v->addLayout(top);
-
-    QSplitter *split = new QSplitter(Qt::Horizontal);
-    channelList = new QListWidget; channelList->setObjectName("channelList"); channelList->setMaximumWidth(200);
-    messageView = new QTextEdit; messageView->setReadOnly(true);
-    messageView->setObjectName("messageView");
-    messageView->setStyleSheet("font-family:monospace");
-    userList = new QListWidget; userList->setObjectName("userList"); userList->setMaximumWidth(170);
-    split->addWidget(channelList); split->addWidget(messageView); split->addWidget(userList);
-    split->setStretchFactor(1, 1);
-    v->addWidget(split, 1);
-
-    QHBoxLayout *bottom = new QHBoxLayout;
-    input = new QLineEdit; input->setPlaceholderText("Type a message, or /help for commands");
-    input->setObjectName("input");
-    QPushButton *sendBtn = new QPushButton("Send");
-    bottom->addWidget(input, 1); bottom->addWidget(sendBtn);
-    v->addLayout(bottom);
-
-    statusLabel = new QLabel; statusLabel->setStyleSheet("color:#555");
-    v->addWidget(statusLabel);
-
-    connect(sendBtn, &QPushButton::clicked, this, &MainWindow::onSend);
+void MainWindow::setupConnections() {
+    connect(ui->connectBtn, &QPushButton::clicked, this, &MainWindow::doConnect);
+    connect(nickEdit, &QLineEdit::returnPressed, this, &MainWindow::doConnect);
+    connect(autojoinEdit, &QLineEdit::returnPressed, this, &MainWindow::doConnect);
+    connect(ui->styleBtn, &QPushButton::clicked, this, &MainWindow::onPickStyle);
+    connect(ui->themeBox, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &MainWindow::onThemeChosen);
+    connect(ui->sendBtn, &QPushButton::clicked, this, &MainWindow::onSend);
     connect(input, &QLineEdit::returnPressed, this, &MainWindow::onSend);
     connect(channelList, &QListWidget::itemClicked, this, &MainWindow::onChannelClicked);
     connect(userList, &QListWidget::itemDoubleClicked, this, &MainWindow::onUserDoubleClicked);
     connect(awayBox, &QCheckBox::toggled, this, &MainWindow::onAwayToggled);
-    connect(disc, &QPushButton::clicked, this, &MainWindow::doDisconnect);
-    stack->addWidget(page);
+    connect(ui->disconnectBtn, &QPushButton::clicked, this, &MainWindow::doDisconnect);
+}
+
+// Based on your loadStyleSheet(): reads a .qss file and applies it to the whole application.
+bool MainWindow::loadStyleSheet(const QString &sheet_name) {
+    QFile file(sheet_name);
+    if (!file.open(QFile::ReadOnly)) return false;
+    QString styleSheet = QString::fromUtf8(file.readAll());
+    qApp->setStyleSheet(styleSheet);
+    return true;
+}
+
+QStringList MainWindow::themeDirs() {
+    QDir app(QApplication::applicationDirPath());
+    return { app.filePath("themes"), app.filePath("styles") };
+}
+
+// Fills the Theme dropdown: "System default" + every *.qss in the theme folders (sorted by name),
+// plus the currently saved stylesheet if it lives somewhere else. Selects the one in use.
+void MainWindow::scanThemes() {
+    QComboBox *box = ui->themeBox;
+    QSettings s;
+    QString current = s.value("stylesheet").toString();
+    bool was = box->blockSignals(true);
+    box->clear();
+    box->addItem("System default", QString());
+    QStringList seen;
+    for (const QString &dir : themeDirs()) {
+        for (const QFileInfo &fi : QDir(dir).entryInfoList({"*.qss"}, QDir::Files | QDir::Readable, QDir::Name)) {
+            QString path = fi.absoluteFilePath();
+            if (seen.contains(path)) continue;
+            seen << path;
+            box->addItem(fi.completeBaseName(), path);
+        }
+    }
+    if (!current.isEmpty() && !seen.contains(QFileInfo(current).absoluteFilePath()) && QFileInfo::exists(current))
+        box->addItem(QFileInfo(current).completeBaseName() + " (custom)", QFileInfo(current).absoluteFilePath());
+    int idx = current.isEmpty() ? 0 : box->findData(QFileInfo(current).absoluteFilePath());
+    box->setCurrentIndex(idx < 0 ? 0 : idx);
+    box->blockSignals(was);
+}
+
+void MainWindow::onThemeChosen(int index) {
+    QString path = ui->themeBox->itemData(index).toString();
+    QSettings s;
+    if (path.isEmpty()) { qApp->setStyleSheet(QString()); s.setValue("stylesheet", QString()); loginError->setText(""); return; }
+    if (loadStyleSheet(path)) { s.setValue("stylesheet", path); loginError->setText(""); }
+    else loginError->setText("Could not read " + path);
+}
+
+void MainWindow::onPickStyle() {
+    QSettings s;
+    QString start = s.value("stylesheet").toString();
+    if (start.isEmpty()) start = themeDirs().first();
+    QString f = QFileDialog::getOpenFileName(this, "Load stylesheet", start,
+                                             "Qt stylesheets (*.qss *.css);;All files (*)");
+    if (f.isEmpty()) return;
+    if (loadStyleSheet(f)) { s.setValue("stylesheet", f); loginError->setText(""); scanThemes(); }
+    else loginError->setText("Could not read " + f);
+}
+
+// "#a, #b c" -> ["#a","#b","#c"]: commas or spaces, '#' added if missing, duplicates dropped.
+QStringList MainWindow::autojoinChannels() const {
+    QStringList out;
+    for (QString c : autojoinEdit->text().split(QRegExp("[,\\s]+"), QString::SkipEmptyParts)) {
+        c = c.trimmed().toLower();
+        if (!c.startsWith("#")) c.prepend("#");
+        if (c.length() > 1 && !out.contains(c)) out << c;
+    }
+    return out.mid(0, 10);   // stay well under the server's flood limit
 }
 
 void MainWindow::setStatus(const QString &s) { if (statusLabel) statusLabel->setText(s); }
@@ -106,12 +138,21 @@ void MainWindow::doConnect() {
     api.setServer(url);
     QString err;
     if (!api.login(nick, err)) { loginError->setText(err); return; }
-    QSettings s; s.setValue("server", url); s.setValue("nick", nick);
+    QSettings s; s.setValue("server", url); s.setValue("nick", nick); s.setValue("autojoin", autojoinEdit->text().trimmed());
     lastId.clear();
+    pmTabs.clear();
     active = "#lobby";
     stack->setCurrentIndex(1);
+    // autojoin: /join each listed channel, then open the first one that worked
+    QString first, failed;
+    for (const QString &ch : autojoinChannels()) {
+        QJsonObject r = api.send("/join " + ch);
+        if (r.contains("error")) { failed += (failed.isEmpty() ? "" : ", ") + ch + " (" + r.value("error").toString() + ")"; continue; }
+        if (first.isEmpty()) first = r.value("switch_channel").toString(ch);
+    }
     refreshChannels();
-    switchTo("#lobby");
+    switchTo(first.isEmpty() ? "#lobby" : first);
+    setStatus(failed.isEmpty() ? "" : "Could not autojoin: " + failed);
     if (!pollTimer) { pollTimer = new QTimer(this); connect(pollTimer, &QTimer::timeout, this, &MainWindow::doPoll); }
     pollTimer->start(2000);
 }
@@ -143,19 +184,25 @@ void MainWindow::refreshChannels() {
         int cnt = unread.value(nick, 0);
         channelList->addItem(QString("@%1%2").arg(nick).arg(cnt > 0 ? QString(" (%1)").arg(cnt) : QString()));
     }
-    // keep the current conversation highlighted after the rebuild
+    selectActiveRow();   // keep the current conversation highlighted after the rebuild
+    channelList->blockSignals(false);
+}
+
+void MainWindow::selectActiveRow() {
     QString want = active.startsWith("@pm_") ? ("@" + active.mid(4)) : active;
+    bool was = channelList->blockSignals(true);
     for (int i = 0; i < channelList->count(); ++i) {
         QString t = channelList->item(i)->text();
         if (t == want || t.startsWith(want + " ")) { channelList->setCurrentRow(i); break; }
     }
-    channelList->blockSignals(false);
+    channelList->blockSignals(was);
 }
 
 void MainWindow::switchTo(const QString &channel) {
     active = channel;
     if (channel.startsWith("@pm_")) pmTabs.insert(channel.mid(4));
     titleLabel->setText(channel.startsWith("@pm_") ? ("Private chat with " + channel.mid(4)) : channel);
+    selectActiveRow();
     messageView->clear();
     userList->clear();
     api.setActive(channel);
