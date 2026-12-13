@@ -10,6 +10,7 @@ define('RATE_WINDOW', 10);            // seconds
 define('RATE_MAX', 12);               // max messages per window per user
 define('RETENTION_DAYS', 30);         // messages older than this are pruned (0 = keep forever)
 define('RETENTION_MAX_PER_CHANNEL', 5000); // hard cap of newest messages kept per channel (0 = no cap)
+define('REGISTER_EXPIRE_DAYS', 365); // registered channels with no activity for this long are removed (0 = never)
 // Encryption key file. Kept as a .php so that if it is ever requested over the web it just exits and
 // leaks nothing. Put it outside the web root if your setup allows (change KEY_FILE below).
 define('KEY_FILE', __DIR__ . '/chat-irc-key.php');
@@ -70,6 +71,10 @@ try {
         created_by INTEGER,
         created_at INTEGER NOT NULL
     )');
+    // 'registered' column added by the channel-registration update (safe to run repeatedly)
+    $have = false; $ti = $db->query("PRAGMA table_info(channels)");
+    while ($r = $ti->fetchArray(SQLITE3_ASSOC)) if ($r['name'] === 'registered') { $have = true; break; }
+    if (!$have) $db->exec("ALTER TABLE channels ADD COLUMN registered INTEGER DEFAULT 0");
     
     $db->exec('CREATE TABLE IF NOT EXISTS channel_members (
         channel_id INTEGER NOT NULL,
@@ -185,6 +190,35 @@ function pruneMessages() {
         $db->exec('DELETE FROM messages WHERE channel_id IS NOT NULL AND id NOT IN (
             SELECT id FROM messages m2 WHERE m2.channel_id = messages.channel_id ORDER BY id DESC LIMIT ' . (int)RETENTION_MAX_PER_CHANNEL . ')');
     }
+    removeEmptyChannels();
+}
+
+// Remove channels nobody is in (unless registered or #lobby), and expire registered channels that
+// have had no activity for REGISTER_EXPIRE_DAYS. Deletes the channel's messages and membership too.
+function removeEmptyChannels() {
+    global $db;
+    $now = time();
+    $expireCut = REGISTER_EXPIRE_DAYS > 0 ? $now - REGISTER_EXPIRE_DAYS * 86400 : 0;
+    $res = $db->query('SELECT id, name, registered, created_at FROM channels');
+    $rows = [];
+    while ($r = $res->fetchArray(SQLITE3_ASSOC)) $rows[] = $r;
+    foreach ($rows as $r) {
+        if ($r['name'] === '#lobby') continue;                       // the lobby is never removed
+        $cnt = $db->querySingle('SELECT COUNT(*) FROM channel_members WHERE channel_id = ' . (int)$r['id']);
+        $lastTs = (int)$db->querySingle('SELECT MAX(timestamp) FROM messages WHERE channel_id = ' . (int)$r['id']);
+        if ($lastTs === 0) $lastTs = (int)$r['created_at'];
+        $drop = false;
+        if (!$r['registered']) {
+            if ($cnt == 0) $drop = true;                             // empty + unregistered -> gone
+        } else {
+            if ($expireCut && $lastTs < $expireCut) $drop = true;    // registered but inactive for a year
+        }
+        if ($drop) {
+            $db->exec('DELETE FROM messages WHERE channel_id = ' . (int)$r['id']);
+            $db->exec('DELETE FROM channel_members WHERE channel_id = ' . (int)$r['id']);
+            $db->exec('DELETE FROM channels WHERE id = ' . (int)$r['id']);
+        }
+    }
 }
 
 // Identify the caller by API token (header/param) first, else the browser session.
@@ -227,6 +261,7 @@ function cleanupStaleUsers($db, $timeoutSeconds = 60) {
         $stmt4->bindValue(1, $userId, SQLITE3_INTEGER);
         $stmt4->execute();
     }
+    removeEmptyChannels();
 }
 
 function systemMessage($channelId, $content) {
@@ -554,6 +589,7 @@ function handleCommand($userId, $text) {
             $stmt->bindValue(2, $userId, SQLITE3_INTEGER);
             $stmt->execute();
             systemMessage($channel['id'], $user['nick'] . " has left " . $channel['name']);
+            removeEmptyChannels();
             if ($activeChannel === $channel['name']) {
                 $stmt = $db->prepare('SELECT name FROM channels c JOIN channel_members cm ON cm.channel_id = c.id WHERE cm.user_id = ? LIMIT 1');
                 $stmt->bindValue(1, $userId, SQLITE3_INTEGER);
@@ -615,6 +651,7 @@ function handleCommand($userId, $text) {
             $stmt->bindValue(2, $victim['id'], SQLITE3_INTEGER);
             $stmt->execute();
             systemMessage($channel['id'], $victim['nick'] . " was kicked by " . $user['nick'] . ($rest ? " ($rest)" : ''));
+            removeEmptyChannels();
             return ['success' => true];
         case 'op': case 'deop': case 'voice': case 'devoice':
             if (!$arg1) return ['error' => "Usage: /$cmd user"];
@@ -632,6 +669,25 @@ function handleCommand($userId, $text) {
             $stmt->execute();
             systemMessage($channel['id'], $user['nick'] . " sets mode " . ($cmd[0] === 'd' ? '-' : '+') . ($cmd === 'op' || $cmd === 'deop' ? 'o' : 'v') . " on " . $target['nick']);
             return ['success' => true];
+        case 'register':
+            if (strpos($activeChannel, '@pm_') === 0) return ['error' => 'No channels in PMs'];
+            $channel = getChannel($activeChannel);
+            if (!$channel) return ['error' => 'Not in a channel'];
+            if (getMemberMode($channel['id'], $userId) !== 'o') return ['error' => 'Only operators can register a channel'];
+            if ($channel['registered']) return ['error' => $channel['name'] . ' is already registered'];
+            $db->exec('UPDATE channels SET registered = 1 WHERE id = ' . (int)$channel['id']);
+            systemMessage($channel['id'], $channel['name'] . ' was registered by ' . $user['nick'] . ' - it will persist even when empty');
+            return ['success' => true];
+        case 'drop':
+            if (strpos($activeChannel, '@pm_') === 0) return ['error' => 'No channels in PMs'];
+            $channel = getChannel($activeChannel);
+            if (!$channel) return ['error' => 'Not in a channel'];
+            if ($channel['name'] === '#lobby') return ['error' => 'Cannot drop #lobby'];
+            if (getMemberMode($channel['id'], $userId) !== 'o') return ['error' => 'Only operators can drop a channel'];
+            if (!$channel['registered']) return ['error' => $channel['name'] . ' is not registered'];
+            $db->exec('UPDATE channels SET registered = 0 WHERE id = ' . (int)$channel['id']);
+            systemMessage($channel['id'], $channel['name'] . ' was unregistered by ' . $user['nick'] . ' - it will be removed once empty');
+            return ['success' => true];
         case 'me':
             if ($allArgs === '') return ['error' => 'Usage: /me action'];
             if (strpos($activeChannel, '@pm_') === 0) {
@@ -645,9 +701,12 @@ function handleCommand($userId, $text) {
             addMessage($channel['id'], $userId, null, 'action', $allArgs);
             return ['success' => true];
         case 'list':
-            $result = $db->query('SELECT name, topic FROM channels ORDER BY name');
+            $result = $db->query('SELECT c.name, c.topic, c.registered, COUNT(cm.user_id) AS users FROM channels c LEFT JOIN channel_members cm ON cm.channel_id = c.id GROUP BY c.id ORDER BY c.name');
             $lines = ['Channel List:'];
-            while ($row = $result->fetchArray(SQLITE3_ASSOC)) $lines[] = $row['name'] . " - " . $row['topic'];
+            while ($row = $result->fetchArray(SQLITE3_ASSOC)) {
+                $tag = $row['registered'] ? ' [registered]' : '';
+                $lines[] = $row['name'] . " (" . (int)$row['users'] . ")" . ($row['topic'] !== '' ? " - " . $row['topic'] : "") . $tag;
+            }
             return ['success' => true, 'list' => $lines];
         case 'who':
             $channel = getChannel($activeChannel);
@@ -678,6 +737,8 @@ function handleCommand($userId, $text) {
                 '/nick newname        - Change nickname',
                 '/msg user message    - Private message (opens new tab)',
                 '/topic [new topic]   - Change topic (ops only)',
+                '/register            - Keep this channel when empty (ops only)',
+                '/drop                - Unregister this channel (ops only)',
                 '/kick user [reason]  - Kick user (ops only)',
                 '/op user             - Grant op (ops only)',
                 '/deop user           - Remove op (ops only)',
