@@ -25,5 +25,11 @@ int main(int argc, char **argv) {
     if (qss != "-" && QFileInfo::exists(qss)) MainWindow::loadStyleSheet(qss);
 
     MainWindow w; w.show();
+#ifdef Q_OS_MACOS
+    // Clicking the Dock icon (or switching back to the app) brings a minimized or tray-hidden window back.
+    QObject::connect(&app, &QGuiApplication::applicationStateChanged, &w, [&w](Qt::ApplicationState st) {
+        if (st == Qt::ApplicationActive && (w.isMinimized() || !w.isVisible())) w.restoreWindow();
+    });
+#endif
     return app.exec();
 }

@@ -1,10 +1,13 @@
-// Talks to the PHP-IRChat HTTP API. All calls are blocking (with a timeout) so the UI code stays
-// simple; each returns the parsed JSON object. Authentication uses the token from login().
+// Talks to the PHP-IRChat HTTP API. User actions use the blocking calls (with a timeout) so the UI
+// code stays simple; the background refresh uses postAsync(). Each returns the parsed JSON object. Authentication uses the token from login().
 #pragma once
 #include <QObject>
 #include <QString>
 #include <QJsonObject>
 #include <QNetworkAccessManager>
+#include <functional>
+
+class QNetworkReply;
 
 class ChatApi : public QObject {
     Q_OBJECT
@@ -17,6 +20,10 @@ public:
 
     // Each returns the JSON reply; check ["error"] for failures. post() is the raw call.
     QJsonObject post(const QString &action, const QJsonObject &params);
+    // Non-blocking version used by the background refresh: no nested event loop, the callback runs
+    // when the reply arrives (or with {"error":...} on failure / timeout).
+    using Callback = std::function<void(const QJsonObject &)>;
+    void postAsync(const QString &action, const QJsonObject &params, Callback cb);
     bool login(const QString &nick, QString &err);
     void logout();
     QJsonObject state();
@@ -29,6 +36,8 @@ public:
 
     QString lastError;
 private:
+    QNetworkReply *startPost(const QString &action, const QJsonObject &params);
+    QJsonObject parseReply(QNetworkReply *reply, bool timedOut);
     QNetworkAccessManager m_net;
     QString m_base, m_token, m_nick;
     int m_timeoutMs = 15000;

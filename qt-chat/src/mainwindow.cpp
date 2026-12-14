@@ -24,6 +24,14 @@
 #include <QScrollBar>
 #include <QSettings>
 #include <QScopedValueRollback>
+#include <QEvent>
+#include <QCloseEvent>
+#include <QSystemTrayIcon>
+#include <QMenu>
+#include <QAction>
+#include <QPainter>
+#include <QPixmap>
+#include <QIcon>
 
 MainWindow::MainWindow(QWidget *parent) : QWidget(parent), ui(new Ui::MainWindow), api(this) {
     ui->setupUi(this);
@@ -39,8 +47,10 @@ MainWindow::MainWindow(QWidget *parent) : QWidget(parent), ui(new Ui::MainWindow
     serverEdit->setText(s.value("server", "http://127.0.0.1:8000/index.php").toString());
     nickEdit->setText(s.value("nick").toString());
     autojoinEdit->setText(s.value("autojoin").toString());
+    ui->trayBox->setChecked(s.value("tray", false).toBool());
 
     scanThemes();
+    setupTray();
     setupConnections();
     setConnectedUi(false);
 }
@@ -58,6 +68,7 @@ void MainWindow::setupConnections() {
     connect(channelList, &QListWidget::itemClicked, this, &MainWindow::onChannelClicked);
     connect(userList, &QListWidget::itemDoubleClicked, this, &MainWindow::onUserDoubleClicked);
     connect(awayBox, &QCheckBox::toggled, this, &MainWindow::onAwayToggled);
+    connect(ui->trayBox, &QCheckBox::toggled, this, [](bool on) { QSettings().setValue("tray", on); });
     connect(ui->disconnectBtn, &QPushButton::clicked, this, &MainWindow::doDisconnect);
 }
 
@@ -130,11 +141,70 @@ QStringList MainWindow::autojoinChannels() const {
     return out.mid(0, 10);   // stay well under the server's flood limit
 }
 
+// ---- tray (menu bar on macOS, system tray on Windows/Linux) ----
+static QIcon makeTrayIcon() {
+    QPixmap pm(64, 64); pm.fill(Qt::transparent);
+    QPainter p(&pm); p.setRenderHint(QPainter::Antialiasing);
+    p.setBrush(QColor("#3d6fb4")); p.setPen(Qt::NoPen);
+    p.drawRoundedRect(QRectF(4, 6, 56, 40), 10, 10);                      // speech bubble
+    QPolygonF tail; tail << QPointF(16, 44) << QPointF(14, 58) << QPointF(30, 44); p.drawPolygon(tail);
+    p.setBrush(Qt::white);
+    for (int i = 0; i < 3; ++i) p.drawEllipse(QPointF(20 + i * 12, 26), 4.5, 4.5);   // "..."
+    return QIcon(pm);
+}
+
+void MainWindow::setupTray() {
+    if (!QSystemTrayIcon::isSystemTrayAvailable()) {
+        ui->trayBox->setEnabled(false);
+        ui->trayBox->setToolTip("No system tray / menu bar area is available on this desktop.");
+        return;
+    }
+    tray = new QSystemTrayIcon(makeTrayIcon(), this);
+    tray->setToolTip("EVOTE Chat");
+    QMenu *menu = new QMenu(this);
+    menu->addAction("Show EVOTE Chat", this, &MainWindow::restoreWindow);
+    menu->addSeparator();
+    menu->addAction("Quit", this, [this]() { quitting = true; if (api.loggedIn()) api.logout(); qApp->quit(); });
+    tray->setContextMenu(menu);
+    connect(tray, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason r) {
+        if (r == QSystemTrayIcon::Trigger || r == QSystemTrayIcon::DoubleClick) {
+            if (isVisible() && !isMinimized() && isActiveWindow()) hideToTray(); else restoreWindow();
+        }
+    });
+    connect(tray, &QSystemTrayIcon::messageClicked, this, &MainWindow::restoreWindow);
+    tray->show();
+    if (windowIcon().isNull()) setWindowIcon(tray->icon());
+}
+
+bool MainWindow::trayActive() const { return tray && tray->isVisible() && ui->trayBox->isChecked(); }
+
+void MainWindow::hideToTray() {
+    hide();
+    if (tray && !trayHintShown) {
+        trayHintShown = true;
+        tray->showMessage("EVOTE Chat", "Still running here. Click the icon (or use its menu) to open it again.",
+                          QSystemTrayIcon::Information, 4000);
+    }
+}
+
+void MainWindow::restoreWindow() {
+    setWindowState((windowState() & ~Qt::WindowMinimized) | Qt::WindowActive);
+    showNormal();
+    raise();
+    activateWindow();
+}
+
+void MainWindow::closeEvent(QCloseEvent *e) {
+    if (!quitting && trayActive()) { e->ignore(); hideToTray(); return; }
+    QWidget::closeEvent(e);
+}
+
 // Chat tab is only usable while connected. Connecting jumps to it; disconnecting goes back to Connect.
 // While connected the Connect button is locked so you can't log in twice; the theme can still change.
 void MainWindow::setConnectedUi(bool connected) {
     tabs->setTabEnabled(1, connected);
     tabs->setTabText(1, connected && !api.nick().isEmpty() ? "Chat - " + api.nick() : "Chat");
+    if (tray) tray->setToolTip(connected ? "EVOTE Chat - " + api.nick() : "EVOTE Chat");
     ui->connectBtn->setEnabled(!connected);
     ui->connectBtn->setText(connected ? "Connected" : "Connect");
     serverEdit->setEnabled(!connected); nickEdit->setEnabled(!connected); autojoinEdit->setEnabled(!connected);
@@ -170,6 +240,7 @@ void MainWindow::doConnect() {
 
 void MainWindow::doDisconnect() {
     if (pollTimer) pollTimer->stop();
+    ++viewGen;
     api.logout();
     messageView->clear(); channelList->clear(); userList->clear();
     setConnectedUi(false);
@@ -178,6 +249,10 @@ void MainWindow::doDisconnect() {
 void MainWindow::refreshChannels() {
     QJsonObject st = api.state();
     if (st.contains("error")) { setStatus(st.value("error").toString()); return; }
+    applyState(st);
+}
+
+void MainWindow::applyState(const QJsonObject &st) {
     // unread counts per PM nick (the server only lists PMs that have unread messages)
     QMap<QString, int> unread;
     for (const QJsonValue &p : st.value("unread_pms").toArray()) {
@@ -185,6 +260,14 @@ void MainWindow::refreshChannels() {
         unread[pm.value("nick").toString()] = pm.value("cnt").toInt();
         pmTabs.insert(pm.value("nick").toString());   // a new PM opens a tab and keeps it
     }
+    // new private message while the window is hidden / not in front -> tray notification
+    if (tray && (!isVisible() || isMinimized() || !isActiveWindow())) {
+        for (auto it = unread.constBegin(); it != unread.constEnd(); ++it)
+            if (it.value() > lastUnread.value(it.key(), 0))
+                tray->showMessage("Private message from " + it.key(),
+                                  QString("%1 unread - click to open").arg(it.value()), QSystemTrayIcon::Information, 5000);
+    }
+    lastUnread = unread;
     channelList->blockSignals(true);
     channelList->clear();
     for (const QJsonValue &c : st.value("channels").toArray())
@@ -210,6 +293,7 @@ void MainWindow::selectActiveRow() {
 }
 
 void MainWindow::switchTo(const QString &channel) {
+    ++viewGen;
     active = channel;
     if (channel.startsWith("@pm_")) pmTabs.insert(channel.mid(4));
     titleLabel->setText(channel.startsWith("@pm_") ? ("Private chat with " + channel.mid(4)) : channel);
@@ -240,6 +324,8 @@ void MainWindow::switchTo(const QString &channel) {
 void MainWindow::appendMessages(const QJsonArray &msgs) {
     for (const QJsonValue &mv : msgs) {
         QJsonObject m = mv.toObject();
+        qint64 mid = m.value("id").toVariant().toLongLong();
+        if (mid > 0 && mid <= lastId.value(active, 0)) continue;   // already shown
         QString t = QDateTime::fromSecsSinceEpoch(m.value("timestamp").toVariant().toLongLong()).toString("HH:mm");
         QString nick = m.value("from_nick").toString();
         QString content = m.value("content").toString().toHtmlEscaped();
@@ -266,16 +352,54 @@ void MainWindow::fetchActive() {
     if (!m.contains("error")) appendMessages(m.value("messages").toArray());
 }
 
+// Background refresh, every 2 s (10 s while minimized). Fully asynchronous: it never runs a nested
+// event loop, so it can't get in the way of window events (minimize/restore on macOS) or clicks.
+// channel_time (cheap) -> messages only if something is new -> state (channel list / PM badges).
+// Replies that arrive after you switched channel, disconnected, or while an action runs are dropped;
+// the next refresh picks them up again (appendMessages skips anything already shown).
 void MainWindow::doPoll() {
-    if (polling) return;
-    QScopedValueRollback<bool> guard(polling, true);
-    fetchActive();
-    refreshChannels();
+    if (busy || pollInFlight || !api.loggedIn()) return;
+    pollInFlight = true;
+    const QString ch = active;
+    const quint64 gen = viewGen;
+    const qint64 since = lastId.value(ch, 0);
+    auto valid = [this, gen]() { return !busy && gen == viewGen && api.loggedIn(); };
+    auto fetchState = [this, valid]() {
+        api.postAsync("state", {}, [this, valid](const QJsonObject &st) {
+            pollInFlight = false;
+            if (valid() && !st.contains("error")) applyState(st);
+        });
+    };
+    auto fetchMessages = [this, ch, since, valid, fetchState]() {
+        api.postAsync("messages", {{"channel", ch}, {"since", QString::number(since)}},
+                      [this, valid, fetchState](const QJsonObject &m) {
+            if (valid() && !m.contains("error")) appendMessages(m.value("messages").toArray());
+            fetchState();
+        });
+    };
+    if (ch.startsWith("@")) { fetchMessages(); return; }     // PMs have no channel_time
+    api.postAsync("channel_time", {{"channel", ch}}, [since, valid, fetchMessages, fetchState](const QJsonObject &ct) {
+        if (valid() && !ct.contains("error") && ct.value("last_id").toVariant().toLongLong() > since) fetchMessages();
+        else fetchState();
+    });
+}
+
+// macOS: refresh slowly while minimized, and catch up straight away when the window comes back.
+void MainWindow::changeEvent(QEvent *e) {
+    // "minimize to tray": instead of the normal minimize, hide the window behind the tray icon.
+    // (Deferred so the window manager finishes the state change first.)
+    if (e->type() == QEvent::WindowStateChange && isMinimized() && trayActive())
+        QTimer::singleShot(0, this, [this]() { if (isMinimized()) hideToTray(); });
+    if (e->type() == QEvent::WindowStateChange && pollTimer && pollTimer->isActive()) {
+        if (isMinimized()) pollTimer->setInterval(10000);
+        else if (pollTimer->interval() != 2000) { pollTimer->setInterval(2000); QTimer::singleShot(0, this, &MainWindow::doPoll); }
+    }
+    QWidget::changeEvent(e);
 }
 
 void MainWindow::onSend() {
-    if (polling) return;                      // don't re-enter while a blocking API call is running
-    QScopedValueRollback<bool> guard(polling, true);
+    if (busy) return;                         // don't re-enter while a blocking API call is running
+    QScopedValueRollback<bool> guard(busy, true);
     QString text = input->text();
     if (text.trimmed().isEmpty()) { input->clear(); return; }
     input->clear();
@@ -291,8 +415,8 @@ void MainWindow::onSend() {
 }
 
 void MainWindow::onUserDoubleClicked() {
-    if (polling) return;                      // don't re-enter while a blocking API call is running
-    QScopedValueRollback<bool> guard(polling, true);
+    if (busy) return;                         // don't re-enter while a blocking API call is running
+    QScopedValueRollback<bool> guard(busy, true);
     if (!userList->currentItem()) return;
     QString t = userList->currentItem()->text();
     while (t.startsWith("@") || t.startsWith("+")) t = t.mid(1);   // strip op/voice prefix
@@ -304,8 +428,8 @@ void MainWindow::onUserDoubleClicked() {
 }
 
 void MainWindow::onChannelClicked() {
-    if (polling) return;                      // don't re-enter while a blocking API call is running
-    QScopedValueRollback<bool> guard(polling, true);
+    if (busy) return;                         // don't re-enter while a blocking API call is running
+    QScopedValueRollback<bool> guard(busy, true);
     QString name = channelList->currentItem()->text();
     if (name.startsWith("@")) {              // PM item "@nick (n)" -> "@pm_nick"
         QString nick = name.mid(1).section(' ', 0, 0);
@@ -316,8 +440,8 @@ void MainWindow::onChannelClicked() {
 }
 
 void MainWindow::onAwayToggled(bool on) {
-    if (polling) return;
-    QScopedValueRollback<bool> guard(polling, true);
+    if (busy) return;
+    QScopedValueRollback<bool> guard(busy, true);
     QJsonObject r = api.setAway(on);
     setStatus(r.contains("error") ? r.value("error").toString() : (on ? "You are marked away." : ""));
 }

@@ -7,7 +7,7 @@
 namespace Ui { class MainWindow; }
 
 class QLineEdit; class QListWidget; class QTextEdit; class QLabel; class QCheckBox;
-class QTabWidget; class QTimer; class QPushButton; class QApplication;
+class QTabWidget; class QSystemTrayIcon; class QMenu; class QTimer; class QPushButton; class QApplication;
 
 class MainWindow : public QWidget {
     Q_OBJECT
@@ -32,12 +32,15 @@ private:
 public:
     // Folders scanned for *.qss themes: themes/ and styles/ next to the program.
     static QStringList themeDirs();
+    void restoreWindow();          // un-minimize / un-hide and bring to front (tray, Dock click)
+    bool trayActive() const;       // tray icon is showing and "minimize and close to tray" is on
     void scanThemes();   // (re)fill the Theme dropdown
 private:
     void switchTo(const QString &channel);
     void fetchActive();
     void appendMessages(const QJsonArray &msgs);
     void refreshChannels();
+    void applyState(const QJsonObject &st);
     void selectActiveRow();
     void setStatus(const QString &s);
     void setConnectedUi(bool connected);
@@ -58,5 +61,16 @@ private:
     QString active = "#lobby";
     QMap<QString, qint64> lastId;   // per channel/PM: last message id seen
     QSet<QString> pmTabs;           // PM conversations open this session (persist even when read)
-    bool polling = false;
+    bool busy = false;           // a user action (blocking API calls) is running
+    bool pollInFlight = false;   // the async background refresh is waiting for replies
+    quint64 viewGen = 0;         // bumped on every channel switch / connect, so late poll replies are dropped
+    QSystemTrayIcon *tray = nullptr;
+    QMap<QString, int> lastUnread;   // to notify (tray balloon) when a new PM arrives while hidden
+    bool quitting = false;
+    bool trayHintShown = false;
+    void setupTray();
+    void hideToTray();
+protected:
+    void changeEvent(QEvent *e) override;
+    void closeEvent(QCloseEvent *e) override;
 };

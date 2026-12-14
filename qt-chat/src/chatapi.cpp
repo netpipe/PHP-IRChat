@@ -8,43 +8,58 @@
 
 ChatApi::ChatApi(QObject *parent) : QObject(parent) {}
 
-// Blocking POST (form-encoded) with a timeout. Adds the auth token automatically.
-QJsonObject ChatApi::post(const QString &action, const QJsonObject &params) {
-    lastError.clear();
+QNetworkReply *ChatApi::startPost(const QString &action, const QJsonObject &params) {
     QUrlQuery q;
     q.addQueryItem("action", action);
     for (auto it = params.begin(); it != params.end(); ++it)
         q.addQueryItem(it.key(), it.value().toVariant().toString());
     if (!m_token.isEmpty()) q.addQueryItem("token", m_token);
-
     QNetworkRequest req((QUrl(m_base)));
     req.setHeader(QNetworkRequest::ContentTypeHeader, "application/x-www-form-urlencoded");
-    QNetworkReply *reply = m_net.post(req, q.toString(QUrl::FullyEncoded).toUtf8());
+    return m_net.post(req, q.toString(QUrl::FullyEncoded).toUtf8());
+}
 
+QJsonObject ChatApi::parseReply(QNetworkReply *reply, bool timedOut) {
+    if (timedOut) return {{"error", "Request timed out"}};
+    QByteArray body = reply->readAll();
+    QNetworkReply::NetworkError nerr = reply->error();
+    if (nerr != QNetworkReply::NoError && body.isEmpty()) return {{"error", "Network error: " + QString::number(nerr)}};
+    QJsonParseError pe;
+    QJsonDocument doc = QJsonDocument::fromJson(body, &pe);
+    if (pe.error != QJsonParseError::NoError || !doc.isObject())
+        return {{"error", "Bad reply from server: " + QString::fromUtf8(body.left(160))}};
+    return doc.object();
+}
+
+// Blocking POST (form-encoded) with a timeout. Adds the auth token automatically.
+QJsonObject ChatApi::post(const QString &action, const QJsonObject &params) {
+    lastError.clear();
+    QNetworkReply *reply = startPost(action, params);
     QEventLoop loop;
     QTimer timer; timer.setSingleShot(true);
     connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
     connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
     timer.start(m_timeoutMs);
     loop.exec();
-
-    if (!timer.isActive()) { reply->abort(); reply->deleteLater(); lastError = "Request timed out"; return {{"error", lastError}}; }
+    bool timedOut = !timer.isActive();
     timer.stop();
-
-    QByteArray body = reply->readAll();
-    QNetworkReply::NetworkError nerr = reply->error();
+    if (timedOut) reply->abort();
+    QJsonObject o = parseReply(reply, timedOut);
     reply->deleteLater();
-    if (nerr != QNetworkReply::NoError && body.isEmpty()) { lastError = "Network error: " + QString::number(nerr); return {{"error", lastError}}; }
-
-    QJsonParseError pe;
-    QJsonDocument doc = QJsonDocument::fromJson(body, &pe);
-    if (pe.error != QJsonParseError::NoError || !doc.isObject()) {
-        lastError = "Bad reply from server: " + QString::fromUtf8(body.left(160));
-        return {{"error", lastError}};
-    }
-    QJsonObject o = doc.object();
     if (o.contains("error")) lastError = o.value("error").toString();
     return o;
+}
+
+void ChatApi::postAsync(const QString &action, const QJsonObject &params, Callback cb) {
+    QNetworkReply *reply = startPost(action, params);
+    auto *timedOut = new bool(false);
+    QTimer::singleShot(m_timeoutMs, reply, [reply, timedOut]() { if (reply->isRunning()) { *timedOut = true; reply->abort(); } });
+    connect(reply, &QNetworkReply::finished, this, [this, reply, timedOut, cb]() {
+        QJsonObject o = parseReply(reply, *timedOut);
+        delete timedOut;
+        reply->deleteLater();
+        if (cb) cb(o);
+    });
 }
 
 bool ChatApi::login(const QString &nick, QString &err) {
