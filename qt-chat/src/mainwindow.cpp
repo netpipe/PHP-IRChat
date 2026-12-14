@@ -1,5 +1,9 @@
 #include "mainwindow.h"
 #include "ui_mainwindow.h"
+#include "botengine.h"
+#include <QPlainTextEdit>
+#include <QTextCursor>
+#include <QTextStream>
 #include <QApplication>
 #include <QFile>
 #include <QFileDialog>
@@ -51,6 +55,7 @@ MainWindow::MainWindow(QWidget *parent) : QWidget(parent), ui(new Ui::MainWindow
 
     scanThemes();
     setupTray();
+    setupBot();
     setupConnections();
     setConnectedUi(false);
 }
@@ -236,12 +241,14 @@ void MainWindow::doConnect() {
     setStatus(failed.isEmpty() ? "" : "Could not autojoin: " + failed);
     if (!pollTimer) { pollTimer = new QTimer(this); connect(pollTimer, &QTimer::timeout, this, &MainWindow::doPoll); }
     pollTimer->start(2000);
+    if (bot->running()) botFetchBaseline();
 }
 
 void MainWindow::doDisconnect() {
     if (pollTimer) pollTimer->stop();
     ++viewGen;
     api.logout();
+    botBaseline = -1; botOutbox.clear(); botUnread.clear(); botSeen.clear(); botPmInFlight.clear();
     messageView->clear(); channelList->clear(); userList->clear();
     setConnectedUi(false);
 }
@@ -275,7 +282,7 @@ void MainWindow::applyState(const QJsonObject &st) {
     // every open PM tab stays listed, read or not, with an unread badge when there is one
     QStringList nicks = pmTabs.values(); nicks.sort();
     for (const QString &nick : nicks) {
-        int cnt = unread.value(nick, 0);
+        int cnt = unread.value(nick, 0) + botUnread.value(nick, 0);
         channelList->addItem(QString("@%1%2").arg(nick).arg(cnt > 0 ? QString(" (%1)").arg(cnt) : QString()));
     }
     selectActiveRow();   // keep the current conversation highlighted after the rebuild
@@ -295,6 +302,7 @@ void MainWindow::selectActiveRow() {
 void MainWindow::switchTo(const QString &channel) {
     ++viewGen;
     active = channel;
+    if (channel.startsWith("@pm_")) botUnread.remove(channel.mid(4));
     if (channel.startsWith("@pm_")) pmTabs.insert(channel.mid(4));
     titleLabel->setText(channel.startsWith("@pm_") ? ("Private chat with " + channel.mid(4)) : channel);
     selectActiveRow();
@@ -321,9 +329,10 @@ void MainWindow::switchTo(const QString &channel) {
     }
 }
 
-void MainWindow::appendMessages(const QJsonArray &msgs) {
+void MainWindow::appendMessages(const QJsonArray &msgs, bool live) {
     for (const QJsonValue &mv : msgs) {
         QJsonObject m = mv.toObject();
+        if (live) botDeliver(active, m);
         qint64 mid = m.value("id").toVariant().toLongLong();
         if (mid > 0 && mid <= lastId.value(active, 0)) continue;   // already shown
         QString t = QDateTime::fromSecsSinceEpoch(m.value("timestamp").toVariant().toLongLong()).toString("HH:mm");
@@ -349,7 +358,7 @@ void MainWindow::fetchActive() {
         if (ct.contains("error") || ct.value("last_id").toVariant().toLongLong() <= lastId.value(active, 0)) return;
     }
     QJsonObject m = api.messages(active, lastId.value(active, 0));
-    if (!m.contains("error")) appendMessages(m.value("messages").toArray());
+    if (!m.contains("error")) appendMessages(m.value("messages").toArray(), true);
 }
 
 // Background refresh, every 2 s (10 s while minimized). Fully asynchronous: it never runs a nested
@@ -367,13 +376,13 @@ void MainWindow::doPoll() {
     auto fetchState = [this, valid]() {
         api.postAsync("state", {}, [this, valid](const QJsonObject &st) {
             pollInFlight = false;
-            if (valid() && !st.contains("error")) applyState(st);
+            if (valid() && !st.contains("error")) { applyState(st); botCheckPms(st); }
         });
     };
     auto fetchMessages = [this, ch, since, valid, fetchState]() {
         api.postAsync("messages", {{"channel", ch}, {"since", QString::number(since)}},
                       [this, valid, fetchState](const QJsonObject &m) {
-            if (valid() && !m.contains("error")) appendMessages(m.value("messages").toArray());
+            if (valid() && !m.contains("error")) appendMessages(m.value("messages").toArray(), true);
             fetchState();
         });
     };
@@ -444,4 +453,200 @@ void MainWindow::onAwayToggled(bool on) {
     QScopedValueRollback<bool> guard(busy, true);
     QJsonObject r = api.setAway(on);
     setStatus(r.contains("error") ? r.value("error").toString() : (on ? "You are marked away." : ""));
+}
+
+// =====================================================================================
+// Bot (miniPython). The script runs on this thread with a step limit, so it can't hang
+// the window; send()/set_away() just queue work here, and the queue goes out over the
+// async API at most one message per 1.1 s (under the server's flood limit).
+// =====================================================================================
+
+void MainWindow::setupBot() {
+    bot = new BotEngine(this);
+    bot->nickFn = [this]() { return api.nick(); };
+    bot->channelFn = [this]() { return active; };
+    bot->awayFn = [this]() { return awayBox->isChecked(); };
+    connect(bot, &BotEngine::output, this, [this](const QString &l, bool e) { botLog(l, e); });
+    connect(bot, &BotEngine::sendRequested, this, [this](const QString &target, const QString &text) {
+        if (botOutbox.size() >= 20) { botLog("Too many queued bot messages, dropped: " + text.left(60), true); return; }
+        botOutbox.append(qMakePair(target, text));
+        if (!botSendTimer->isActive()) { botSendTimer->start(); QTimer::singleShot(0, this, &MainWindow::botSendNext); }
+    });
+    connect(bot, &BotEngine::awayRequested, this, [this](bool on) {
+        bool was = awayBox->blockSignals(true); awayBox->setChecked(on); awayBox->blockSignals(was);
+        if (!api.loggedIn()) return;
+        api.postAsync("set_away", {{"away", on ? "1" : "0"}}, [this, on](const QJsonObject &r) {
+            if (r.contains("error")) botLog("set_away failed: " + r.value("error").toString(), true);
+            else { botLog(on ? "Away: on" : "Away: off"); setStatus(on ? "You are marked away (by the bot)." : ""); }
+        });
+    });
+    botSendTimer = new QTimer(this);
+    botSendTimer->setInterval(1100);
+    connect(botSendTimer, &QTimer::timeout, this, &MainWindow::botSendNext);
+
+    QSettings s;
+    QString script = s.value("botScript").toString();
+    if (script.trimmed().isEmpty()) {
+        QFile f(":/bots/help_bot.py");
+        if (f.open(QFile::ReadOnly)) script = QString::fromUtf8(f.readAll());
+    }
+    ui->botEditor->setPlainText(script);
+    QFontMetrics fm(ui->botEditor->font());
+    ui->botEditor->setTabStopDistance(4 * fm.horizontalAdvance(' '));
+    ui->botSplitter->setSizes({400, 160});
+
+    connect(ui->botEditor, &QPlainTextEdit::textChanged, this, [this]() {
+        QSettings().setValue("botScript", ui->botEditor->toPlainText());
+    });
+    connect(ui->botEnableBox, &QCheckBox::toggled, this, [this](bool on) {
+        QSettings().setValue("botEnabled", on);
+        if (on) startBot(); else stopBot("Bot stopped.");
+    });
+    connect(ui->botReloadBtn, &QPushButton::clicked, this, [this]() {
+        if (ui->botEnableBox->isChecked()) startBot();
+        else botLog("Saved. Tick \"Enable bot\" to run it.");
+    });
+    connect(ui->botExampleBtn, &QPushButton::clicked, this, [this]() {
+        QFile f(":/bots/help_bot.py");
+        if (!f.open(QFile::ReadOnly)) return;
+        QTextCursor c(ui->botEditor->document());          // via a cursor, so Ctrl+Z brings your script back
+        c.select(QTextCursor::Document);
+        c.insertText(QString::fromUtf8(f.readAll()));
+        botLog("Example !help bot loaded into the editor (Ctrl+Z undoes). Press Reload to run it.");
+    });
+    connect(ui->botOpenBtn, &QPushButton::clicked, this, [this]() {
+        QString fn = QFileDialog::getOpenFileName(this, "Open bot script", QSettings().value("botDir").toString(),
+                                                  "Python scripts (*.py);;All files (*)");
+        if (fn.isEmpty()) return;
+        QFile f(fn);
+        if (!f.open(QFile::ReadOnly)) { botLog("Could not read " + fn, true); return; }
+        QSettings().setValue("botDir", QFileInfo(fn).absolutePath());
+        QTextCursor c(ui->botEditor->document());
+        c.select(QTextCursor::Document);
+        c.insertText(QString::fromUtf8(f.readAll()));
+        botLog("Opened " + fn + (ui->botEnableBox->isChecked() ? " - press Reload to run it." : ""));
+    });
+    connect(ui->botSaveBtn, &QPushButton::clicked, this, [this]() {
+        QString fn = QFileDialog::getSaveFileName(this, "Save bot script", QSettings().value("botDir").toString(),
+                                                  "Python scripts (*.py)");
+        if (fn.isEmpty()) return;
+        if (!fn.endsWith(".py")) fn += ".py";
+        QFile f(fn);
+        if (!f.open(QFile::WriteOnly | QFile::Truncate)) { botLog("Could not write " + fn, true); return; }
+        f.write(ui->botEditor->toPlainText().toUtf8());
+        QSettings().setValue("botDir", QFileInfo(fn).absolutePath());
+        botLog("Saved " + fn);
+    });
+
+    if (s.value("botEnabled", false).toBool()) ui->botEnableBox->setChecked(true);   // starts it
+}
+
+void MainWindow::botLog(const QString &line, bool error) {
+    QString t = QDateTime::currentDateTime().toString("HH:mm:ss");
+    ui->botConsole->appendHtml(QString("<span style='color:%1'>[%2] %3</span>")
+                               .arg(error ? "#e06c75" : "#98a1b0", t, line.toHtmlEscaped()));
+}
+
+void MainWindow::startBot() {
+    bot->stop();
+    botOutbox.clear(); botSeen.clear(); botPmInFlight.clear(); botBaseline = -1;
+    if (!bot->start(ui->botEditor->toPlainText())) {
+        bool was = ui->botEnableBox->blockSignals(true);
+        ui->botEnableBox->setChecked(false);
+        ui->botEnableBox->blockSignals(was);
+        QSettings().setValue("botEnabled", false);
+        ui->botStatusLabel->setText("Error - see the console below");
+        return;
+    }
+    ui->botStatusLabel->setText(bot->hasHandler() ? "Running"
+                                                  : "Running - but no on_message() defined, so it won't see messages");
+    botLog("Bot started.");
+    if (api.loggedIn()) botFetchBaseline();
+    else botLog("Not connected yet - the bot starts listening when you connect.");
+}
+
+void MainWindow::stopBot(const QString &why) {
+    bot->stop();
+    botOutbox.clear(); botSendTimer->stop(); botBaseline = -1;
+    ui->botStatusLabel->setText("Stopped");
+    if (!why.isEmpty()) botLog(why);
+}
+
+// The bot only answers messages that arrive after it started: ask the server for the newest
+// message id right now and ignore everything up to it.
+void MainWindow::botFetchBaseline() {
+    botBaseline = -1;
+    api.postAsync("state", {}, [this](const QJsonObject &st) {
+        if (!bot->running() || !api.loggedIn()) return;
+        if (st.contains("max_id")) {
+            botBaseline = st.value("max_id").toVariant().toLongLong();
+            botPmSupport = true;
+        } else {
+            qint64 m = 0;
+            for (qint64 v : lastId) m = qMax(m, v);
+            botBaseline = m;
+            botPmSupport = false;
+            botLog("This server's index.php is the older one: the bot works in the channel you're viewing, "
+                   "but answering private messages needs the updated index.php.", true);
+        }
+        botLog(QString("Listening for new messages as %1.").arg(api.nick()));
+    });
+}
+
+void MainWindow::botDeliver(const QString &chanKey, const QJsonObject &m) {
+    if (!bot || !bot->running() || botBaseline < 0) return;
+    qint64 id = m.value("id").toVariant().toLongLong();
+    if (id <= botBaseline || id <= botSeen.value(chanKey, 0)) return;
+    botSeen[chanKey] = id;
+    QString type = m.value("msg_type").toString();
+    if (type != "msg" && type != "pm") return;                       // not system lines or /me actions
+    QString from = m.value("from_nick").toString();
+    if (from.isEmpty() || from.compare(api.nick(), Qt::CaseInsensitive) == 0) return;   // never its own
+    QString chanArg = chanKey.startsWith("@pm_") ? "@" + chanKey.mid(4) : chanKey;
+    bot->deliver(chanArg, from, m.value("content").toString(), chanKey);
+}
+
+// Private messages in conversations you don't have open: fetch the new ones for the bot.
+// The server then counts them as read, so they're kept as an unread badge here instead.
+void MainWindow::botCheckPms(const QJsonObject &st) {
+    if (!bot->running() || !botPmSupport || botBaseline < 0) return;
+    for (const QJsonValue &p : st.value("unread_pms").toArray()) {
+        QJsonObject pm = p.toObject();
+        QString nick = pm.value("nick").toString();
+        QString key = "@pm_" + nick;
+        if (nick.isEmpty() || key == active) continue;                // the open one comes in with the normal refresh
+        qint64 since = qMax(botSeen.value(key, 0), botBaseline);
+        if (pm.value("max_id").toVariant().toLongLong() <= since || botPmInFlight.contains(nick)) continue;
+        botPmInFlight.insert(nick);
+        api.postAsync("messages", {{"channel", key}, {"since", QString::number(since)}}, [this, nick, key](const QJsonObject &r) {
+            botPmInFlight.remove(nick);
+            if (r.contains("error") || !bot->running()) return;
+            int fresh = 0;
+            for (const QJsonValue &mv : r.value("messages").toArray()) {
+                QJsonObject m = mv.toObject();
+                qint64 id = m.value("id").toVariant().toLongLong();
+                if (id > qMax(botSeen.value(key, 0), botBaseline) && m.value("msg_type").toString() == "pm"
+                    && m.value("from_nick").toString().compare(api.nick(), Qt::CaseInsensitive) != 0) ++fresh;
+                botDeliver(key, m);
+            }
+            if (fresh && key != active) { botUnread[nick] += fresh; pmTabs.insert(nick); }
+        });
+    }
+}
+
+void MainWindow::botSendNext() {
+    if (botOutbox.isEmpty()) { botSendTimer->stop(); return; }
+    if (!api.loggedIn()) { botOutbox.clear(); botSendTimer->stop(); return; }
+    QPair<QString, QString> item = botOutbox.takeFirst();
+    const QString target = item.first, text = item.second;
+    if (text.trimmed().isEmpty()) return;
+    QJsonObject params{{"text", text}};
+    if (botPmSupport) params.insert("channel", target);               // plain text, never a /command (server side)
+    else {
+        if (target != active) { botLog("Can't send to " + target + " with the older index.php (only to the channel you're viewing).", true); return; }
+        if (text.trimmed().startsWith("/")) { botLog("Not sent (bot messages can't start with / on the older index.php): " + text.left(60), true); return; }
+    }
+    api.postAsync("send", params, [this, target](const QJsonObject &r) {
+        if (r.contains("error")) botLog("Send to " + target + " failed: " + r.value("error").toString(), true);
+    });
 }

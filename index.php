@@ -382,7 +382,8 @@ switch ($action) {
             'user' => $user,
             'channels' => $channels,
             'active_channel' => $_SESSION['active_channel'] ?? ($channels[0]['name'] ?? '#lobby'),
-            'unread_pms' => $pms
+            'unread_pms' => $pms,
+            'max_id' => (int)$db->querySingle('SELECT MAX(id) FROM messages')   // newest message id anywhere (bots start from here)
         ]);
         break;
     
@@ -498,11 +499,14 @@ switch ($action) {
         $st = $db->prepare('UPDATE users SET rate_start = ?, rate_count = ? WHERE id = ?');
         $st->bindValue(1, $ws, SQLITE3_INTEGER); $st->bindValue(2, $rc + 1, SQLITE3_INTEGER); $st->bindValue(3, $userId, SQLITE3_INTEGER); $st->execute();
         
-        if (substr($text, 0, 1) === '/') {
+        // with an explicit "channel" (bot messages) the text is always plain text, never a /command,
+        // so e.g. "!echo /quit" can't make someone's bot run /quit
+        if (substr($text, 0, 1) === '/' && trim($_POST['channel'] ?? '') === '') {
             respond(handleCommand($userId, $text));
         }
         
-        $activeChannel = $_SESSION['active_channel'] ?? '#lobby';
+        // optional "channel": send to that channel / @pm_nick without changing the active one (used by bots)
+        $activeChannel = trim($_POST['channel'] ?? '') !== '' ? trim($_POST['channel']) : ($_SESSION['active_channel'] ?? '#lobby');
         if (strpos($activeChannel, '@pm_') === 0) {
             $targetNick = substr($activeChannel, 4);
             $target = getUserByNick($targetNick);

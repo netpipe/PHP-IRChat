@@ -1,0 +1,385 @@
+--- a/miniPython.h
++++ b/miniPython.h
+@@ -53,6 +53,32 @@
+ PyObject *PyObject_Str(PyObject *o);
+ PyObject *PyObject_CallObject(PyObject *callable, PyObject *args);
+ 
++/* ---- embedding helpers (added for the EVOTE chat bot) -------------------
++ * PyMini_RunString   like PyRun_SimpleString, but prints nothing: returns 0,
++ *                    or -1 with the message in PyMini_LastError().
++ * PyMini_AddFunction makes a C function callable from scripts as name(...).
++ *                    `name` must stay valid (use a string literal). The
++ *                    function gets the argument tuple and returns a new
++ *                    reference (or Py_None, or NULL after PyMini_SetError).
++ * PyMini_GetGlobal   new reference to a script global, or NULL.
++ * PyMini_SetLimits   guard rails for untrusted scripts: max statements +
++ *                    calls per run (reset with PyMini_ResetSteps), and max
++ *                    call depth. 0 = unlimited, which is the default, so
++ *                    existing programs behave exactly as before.            */
++int         PyMini_RunString(const char *src);
++const char *PyMini_LastError(void);
++void        PyMini_SetError(const char *msg);
++int         PyMini_AddFunction(const char *name, PyObject *(*fn)(PyObject *args));
++PyObject   *PyMini_GetGlobal(const char *name);
++int         PyMini_ArgCount(PyObject *args);
++PyObject   *PyMini_GetArg(PyObject *args, int i);          /* borrowed */
++PyObject   *PyMini_NewArgs(void);
++int         PyMini_AppendArg(PyObject *args, PyObject *item); /* adds its own reference */
++int         PyMini_IsString(PyObject *o);
++int         PyMini_IsTrue(PyObject *o);
++void        PyMini_SetLimits(long long max_steps, int max_depth);
++void        PyMini_ResetSteps(void);
++
+ #ifdef __cplusplus
+ }
+ #endif
+@@ -244,6 +270,11 @@
+ static Env *GLOBAL_ENV = NULL;
+ static int mp_initialized = 0;
+ 
++/* Guard rails (PyMini_SetLimits). 0 = off. */
++static long long mp_steps = 0, mp_max_steps = 0;
++static int mp_depth = 0, mp_max_depth = 0;
++#define MP_MAX_BUILD (10 * 1000 * 1000)   /* biggest string/range built while limits are on */
++
+ static Token *toks = NULL;
+ static int ntok = 0;
+ static int cap_toks = 0;
+@@ -1010,6 +1041,10 @@
+         if (l->type == PY_STR && is_num(r)) {
+             long long n = as_long(r);
+             if (n < 0) n = 0;
++            if (mp_max_steps && l->u.str.len && n > (long long)(MP_MAX_BUILD / l->u.str.len)) {
++                set_error("MemoryError: string repetition result is too large");
++                return NULL;
++            }
+ 
+             Buf b;
+             buf_init(&b);
+@@ -1025,6 +1060,10 @@
+         if (r->type == PY_STR && is_num(l)) {
+             long long n = as_long(l);
+             if (n < 0) n = 0;
++            if (mp_max_steps && r->u.str.len && n > (long long)(MP_MAX_BUILD / r->u.str.len)) {
++                set_error("MemoryError: string repetition result is too large");
++                return NULL;
++            }
+ 
+             Buf b;
+             buf_init(&b);
+@@ -2834,6 +2873,11 @@
+ static int exec(Node *n, Env *env, PyObject **ret) {
+     if (!n) return S_OK;
+ 
++    if (mp_max_steps && n->kind != N_SUITE && ++mp_steps > mp_max_steps) {
++        set_error("script ran too long (step limit %lld reached)", mp_max_steps);
++        return S_ERR;
++    }
++
+     switch (n->kind) {
+         case N_SUITE: {
+             for (int i = 0; i < n->nkids; i++) {
+@@ -3075,13 +3119,20 @@
+             return NULL;
+         }
+ 
++        if (mp_max_depth && mp_depth >= mp_max_depth) {
++            set_error("RecursionError: maximum call depth (%d) exceeded", mp_max_depth);
++            return NULL;
++        }
++
+         Env *e = env_new(f->u.func.closure);
+ 
+         for (int i = 0; i < f->u.func.nparams; i++)
+             env_set_local(e, f->u.func.params[i], args->u.seq.items[i]);
+ 
+         PyObject *ret = NULL;
++        mp_depth++;
+         int st = exec(f->u.func.body, e, &ret);
++        mp_depth--;
+ 
+         env_decref(e);
+ 
+@@ -3261,6 +3312,15 @@
+         return NULL;
+     }
+ 
++    if (mp_max_steps) {
++        long long count = step > 0 ? (stop > start ? (stop - start + step - 1) / step : 0)
++                                   : (start > stop ? (start - stop - step - 1) / (-step) : 0);
++        if (count > MP_MAX_BUILD || count > mp_max_steps) {
++            set_error("MemoryError: range() of %lld items is too large here", count);
++            return NULL;
++        }
++    }
++
+     PyObject *l = new_list();
+ 
+     if (step > 0) {
+@@ -3841,6 +3901,124 @@
+             return r;
+         }
+ 
++        /* startswith / endswith (one str argument, like Python's common case) */
++        if ((!strcmp(name, "startswith") || !strcmp(name, "endswith")) && n == 1) {
++            PyObject *p = arg(args, 0);
++            if (p->type != PY_STR) { set_error("TypeError: %s arg must be str", name); return NULL; }
++            size_t pl = p->u.str.len;
++            if (pl > len) return new_bool(0);
++            const char *at = name[0] == 's' ? s : s + (len - pl);
++            return new_bool(memcmp(at, p->u.str.s, pl) == 0);
++        }
++
++        /* strip / lstrip / rstrip: whitespace, or any of the given characters */
++        if ((!strcmp(name, "strip") || !strcmp(name, "lstrip") || !strcmp(name, "rstrip")) && n <= 1) {
++            const char *chars = NULL;
++            size_t nchars = 0;
++            if (n == 1 && arg(args, 0) != Py_None) {
++                if (arg(args, 0)->type != PY_STR) { set_error("TypeError: %s arg must be None or str", name); return NULL; }
++                chars = arg(args, 0)->u.str.s;
++                nchars = arg(args, 0)->u.str.len;
++            }
++            size_t a = 0, b = len;
++            #define MP_STRIPPABLE(c) (chars ? (memchr(chars, (c), nchars) != NULL) : (isspace((unsigned char)(c)) != 0))
++            if (name[0] != 'r') while (a < b && MP_STRIPPABLE(s[a])) a++;
++            if (name[0] != 'l') while (b > a && MP_STRIPPABLE(s[b - 1])) b--;
++            #undef MP_STRIPPABLE
++            return new_str_len(s + a, b - a);
++        }
++
++        /* split(): on runs of whitespace; split(sep): on every sep */
++        if (!strcmp(name, "split") && n <= 1) {
++            PyObject *out = new_list();
++            if (n == 0 || arg(args, 0) == Py_None) {
++                size_t i = 0;
++                for (;;) {
++                    while (i < len && isspace((unsigned char)s[i])) i++;
++                    if (i >= len) break;
++                    size_t j = i;
++                    while (j < len && !isspace((unsigned char)s[j])) j++;
++                    PyObject *piece = new_str_len(s + i, j - i);
++                    seq_append(out, piece);
++                    Py_DecRef(piece);
++                    i = j;
++                }
++                return out;
++            }
++            PyObject *sepo = arg(args, 0);
++            if (sepo->type != PY_STR) { Py_DecRef(out); set_error("TypeError: must be str or None"); return NULL; }
++            const char *sep = sepo->u.str.s;
++            size_t sl = sepo->u.str.len;
++            if (sl == 0) { Py_DecRef(out); set_error("ValueError: empty separator"); return NULL; }
++            size_t i = 0;
++            for (;;) {
++                size_t j = i;
++                while (j + sl <= len && memcmp(s + j, sep, sl) != 0) j++;
++                if (j + sl > len) j = len;
++                PyObject *piece = new_str_len(s + i, j - i);
++                seq_append(out, piece);
++                Py_DecRef(piece);
++                if (j >= len) break;
++                i = j + sl;
++            }
++            return out;
++        }
++
++        /* sep.join(list_or_tuple_of_str) */
++        if (!strcmp(name, "join") && n == 1) {
++            PyObject *seq = arg(args, 0);
++            if (seq->type != PY_LIST && seq->type != PY_TUPLE) { set_error("TypeError: can only join a list or tuple"); return NULL; }
++            Buf b;
++            buf_init(&b);
++            for (size_t i = 0; i < seq->u.seq.len; i++) {
++                PyObject *it = seq->u.seq.items[i];
++                if (it->type != PY_STR) {
++                    free(b.s);
++                    set_error("TypeError: sequence item %d: expected str instance", (int)i);
++                    return NULL;
++                }
++                if (i) buf_add(&b, s, len);
++                buf_add(&b, it->u.str.s, it->u.str.len);
++            }
++            PyObject *o = new_str_len(b.s ? b.s : "", b.len);
++            free(b.s);
++            return o;
++        }
++
++        /* replace(old, new) -- all occurrences */
++        if (!strcmp(name, "replace") && n == 2) {
++            PyObject *oo = arg(args, 0), *no = arg(args, 1);
++            if (oo->type != PY_STR || no->type != PY_STR) { set_error("TypeError: replace() arguments must be str"); return NULL; }
++            const char *old = oo->u.str.s, *nw = no->u.str.s;
++            size_t ol = oo->u.str.len, nl = no->u.str.len;
++            Buf b;
++            buf_init(&b);
++            if (ol == 0) {                       /* Python inserts `new` around every character */
++                for (size_t i = 0; i < len; i++) { buf_add(&b, nw, nl); buf_add(&b, s + i, 1); }
++                buf_add(&b, nw, nl);
++            } else {
++                size_t i = 0;
++                while (i < len) {
++                    if (i + ol <= len && memcmp(s + i, old, ol) == 0) { buf_add(&b, nw, nl); i += ol; }
++                    else { buf_add(&b, s + i, 1); i++; }
++                }
++            }
++            PyObject *o = new_str_len(b.s ? b.s : "", b.len);
++            free(b.s);
++            return o;
++        }
++
++        /* find(sub) -> index or -1 */
++        if (!strcmp(name, "find") && n == 1) {
++            PyObject *p = arg(args, 0);
++            if (p->type != PY_STR) { set_error("TypeError: must be str"); return NULL; }
++            size_t pl = p->u.str.len;
++            if (pl == 0) return new_int(0);
++            for (size_t i = 0; i + pl <= len; i++)
++                if (memcmp(s + i, p->u.str.s, pl) == 0) return new_int((long long)i);
++            return new_int(-1);
++        }
++
+         set_error("unsupported string method");
+         return NULL;
+     }
+@@ -3857,11 +4035,15 @@
+     if (mp_initialized)
+         return;
+ 
+-    Py_None = new_obj(PY_NONE);
+-    Py_True = new_obj(PY_BOOL);
+-    Py_True->u.b = 1;
+-    Py_False = new_obj(PY_BOOL);
+-    Py_False->u.b = 0;
++    /* None/True/False are never freed by Py_Finalize, so reuse them on a
++       re-initialize instead of allocating (and leaking) a fresh set. */
++    if (!Py_None) {
++        Py_None = new_obj(PY_NONE);
++        Py_True = new_obj(PY_BOOL);
++        Py_True->u.b = 1;
++        Py_False = new_obj(PY_BOOL);
++        Py_False->u.b = 0;
++    }
+ 
+     GLOBAL_ENV = env_new(NULL);
+     register_builtins();
+@@ -3915,14 +4097,23 @@
+     mp_initialized = 0;
+ }
+ 
+-int PyRun_SimpleString(const char *src) {
++/* The interpreter proper. Prints nothing; the error (if any) is left in
++   py_err for PyMini_LastError(). PyRun_SimpleString below is this plus the
++   usual message on stderr, so it behaves exactly as before. */
++static int mp_syntax_error = 0;
++
++int PyMini_RunString(const char *src) {
+     if (!mp_initialized)
+         Py_Initialize();
+ 
++    py_err[0] = 0;
++    mp_depth = 0;
++    mp_syntax_error = 0;
++
+     clear_tokens();
+ 
+     if (lex_src(src) < 0) {
+-        fprintf(stderr, "SyntaxError: %s\n", py_err);
++        mp_syntax_error = 1;
+         clear_tokens();
+         return -1;
+     }
+@@ -3931,7 +4122,7 @@
+ 
+     Node *prog = parse_program();
+     if (!prog) {
+-        fprintf(stderr, "SyntaxError: %s\n", py_err);
++        mp_syntax_error = 1;
+         clear_tokens();
+         return -1;
+     }
+@@ -3946,7 +4137,6 @@
+     clear_tokens();
+ 
+     if (st == S_ERR) {
+-        fprintf(stderr, "Error: %s\n", py_err);
+         return -1;
+     }
+ 
+@@ -3957,7 +4147,6 @@
+         if (st != S_ERR)
+             set_error("break/continue/return outside loop or function");
+ 
+-        fprintf(stderr, "Error: %s\n", py_err);
+         return -1;
+     }
+ 
+@@ -3967,6 +4156,13 @@
+     return 0;
+ }
+ 
++int PyRun_SimpleString(const char *src) {
++    int r = PyMini_RunString(src);
++    if (r < 0)
++        fprintf(stderr, mp_syntax_error ? "SyntaxError: %s\n" : "Error: %s\n", py_err);
++    return r;
++}
++
+ /* ---------------------------------------------------------------- */
+ /* Mini C API wrappers                                               */
+ /* ---------------------------------------------------------------- */
+@@ -4046,7 +4242,54 @@
+ }
+ 
+ PyObject *PyObject_CallObject(PyObject *callable, PyObject *args) {
++    mp_depth = 0;
+     return call_object(callable, args);
+ }
+ 
++/* ---- embedding helpers ---- */
++
++const char *PyMini_LastError(void) { return py_err; }
++
++void PyMini_SetError(const char *msg) { set_error("%s", msg ? msg : "error"); }
++
++int PyMini_AddFunction(const char *name, PyObject *(*fn)(PyObject *args)) {
++    if (!name || !fn) return -1;
++    if (!mp_initialized) Py_Initialize();
++    reg_builtin(name, fn);
++    return 0;
++}
++
++PyObject *PyMini_GetGlobal(const char *name) {
++    if (!mp_initialized || !name) return NULL;
++    return env_get(GLOBAL_ENV, name);
++}
++
++int PyMini_ArgCount(PyObject *args) {
++    return args ? args_len(args) : 0;
++}
++
++PyObject *PyMini_GetArg(PyObject *args, int i) {
++    if (!args || i < 0 || i >= args_len(args)) return NULL;
++    return arg(args, i);
++}
++
++PyObject *PyMini_NewArgs(void) { return new_tuple(); }
++
++int PyMini_AppendArg(PyObject *args, PyObject *item) {
++    if (!args || !item || (args->type != PY_TUPLE && args->type != PY_LIST)) return -1;
++    seq_append(args, item);
++    return 0;
++}
++
++int PyMini_IsString(PyObject *o) { return o && o->type == PY_STR; }
++
++int PyMini_IsTrue(PyObject *o) { return o ? obj_true(o) : 0; }
++
++void PyMini_SetLimits(long long max_steps, int max_depth) {
++    mp_max_steps = max_steps > 0 ? max_steps : 0;
++    mp_max_depth = max_depth > 0 ? max_depth : 0;
++}
++
++void PyMini_ResetSteps(void) { mp_steps = 0; }
++
+ #endif /* MINI_PY_IMPLEMENTATION */
+\ No newline at end of file

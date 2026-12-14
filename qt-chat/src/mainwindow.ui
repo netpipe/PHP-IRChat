@@ -184,6 +184,73 @@
        </item>
       </layout>
      </widget>
+     <!-- ===================== tab 3: bot (miniPython) ===================== -->
+     <widget class="QWidget" name="botPage">
+      <attribute name="title"><string>Bot</string></attribute>
+      <layout class="QVBoxLayout" name="botLayout">
+       <item>
+        <layout class="QHBoxLayout" name="botTopBar">
+         <item>
+          <widget class="QCheckBox" name="botEnableBox">
+           <property name="text"><string>Enable bot</string></property>
+           <property name="toolTip"><string>Run the script below. Unticking stops it immediately.</string></property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QLabel" name="botStatusLabel">
+           <property name="sizePolicy">
+            <sizepolicy hsizetype="Expanding" vsizetype="Preferred"><horstretch>1</horstretch><verstretch>0</verstretch></sizepolicy>
+           </property>
+           <property name="text"><string>Stopped</string></property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QPushButton" name="botReloadBtn">
+           <property name="text"><string>Reload</string></property>
+           <property name="toolTip"><string>Restart the bot with the script as it is in the editor now</string></property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QPushButton" name="botExampleBtn">
+           <property name="text"><string>Example</string></property>
+           <property name="toolTip"><string>Put the example !help bot in the editor</string></property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QPushButton" name="botOpenBtn"><property name="text"><string>Open...</string></property></widget>
+         </item>
+         <item>
+          <widget class="QPushButton" name="botSaveBtn"><property name="text"><string>Save as...</string></property></widget>
+         </item>
+        </layout>
+       </item>
+       <item>
+        <widget class="QSplitter" name="botSplitter">
+         <property name="sizePolicy">
+          <sizepolicy hsizetype="Expanding" vsizetype="Expanding"><horstretch>0</horstretch><verstretch>1</verstretch></sizepolicy>
+         </property>
+         <property name="orientation"><enum>Qt::Vertical</enum></property>
+         <widget class="QPlainTextEdit" name="botEditor">
+          <property name="font"><font><family>Monospace</family></font></property>
+          <property name="lineWrapMode"><enum>QPlainTextEdit::NoWrap</enum></property>
+          <property name="tabChangesFocus"><bool>false</bool></property>
+         </widget>
+         <widget class="QPlainTextEdit" name="botConsole">
+          <property name="font"><font><family>Monospace</family></font></property>
+          <property name="readOnly"><bool>true</bool></property>
+          <property name="maximumBlockCount"><number>1000</number></property>
+          <property name="placeholderText"><string>Bot console: print() output and errors show here</string></property>
+         </widget>
+        </widget>
+       </item>
+       <item>
+        <widget class="QLabel" name="botHelpLabel">
+         <property name="wordWrap"><bool>true</bool></property>
+         <property name="text"><string>Write def on_message(channel, nick, text) - it runs for each new message from others (the channel you are viewing, and private messages as "@nick"). Call send(text) to reply, send_to(target, text), set_away(1/0), is_away(), my_nick(), current_channel(), print().</string></property>
+        </widget>
+       </item>
+      </layout>
+     </widget>
     </widget>
    </item>
   </layout>

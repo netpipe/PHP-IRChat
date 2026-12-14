@@ -2,12 +2,14 @@
 #include <QWidget>
 #include <QMap>
 #include <QSet>
+#include <QList>
+#include <QPair>
 #include "chatapi.h"
 
 namespace Ui { class MainWindow; }
 
 class QLineEdit; class QListWidget; class QTextEdit; class QLabel; class QCheckBox;
-class QTabWidget; class QSystemTrayIcon; class QMenu; class QTimer; class QPushButton; class QApplication;
+class BotEngine; class QTabWidget; class QSystemTrayIcon; class QMenu; class QTimer; class QPushButton; class QApplication;
 
 class MainWindow : public QWidget {
     Q_OBJECT
@@ -38,7 +40,7 @@ public:
 private:
     void switchTo(const QString &channel);
     void fetchActive();
-    void appendMessages(const QJsonArray &msgs);
+    void appendMessages(const QJsonArray &msgs, bool live = false);   // live = new (not history) -> also to the bot
     void refreshChannels();
     void applyState(const QJsonObject &st);
     void selectActiveRow();
@@ -70,6 +72,24 @@ private:
     bool trayHintShown = false;
     void setupTray();
     void hideToTray();
+
+    // ---- bot (miniPython, Bot tab) ----
+    BotEngine *bot = nullptr;
+    qint64 botBaseline = -1;              // only messages newer than this go to the bot (server max_id when it started)
+    bool botPmSupport = false;            // server is new enough: max_id in state + send(channel=...)
+    QMap<QString, qint64> botSeen;        // per #channel / @pm_nick: newest id already given to the bot
+    QMap<QString, int> botUnread;         // PMs the bot read in the background: keeps your unread badge
+    QSet<QString> botPmInFlight;
+    QList<QPair<QString, QString>> botOutbox;   // queued bot messages: (target, text)
+    QTimer *botSendTimer = nullptr;
+    void setupBot();
+    void startBot();
+    void stopBot(const QString &why);
+    void botLog(const QString &line, bool error = false);
+    void botFetchBaseline();
+    void botDeliver(const QString &chanKey, const QJsonObject &m);
+    void botCheckPms(const QJsonObject &st);
+    void botSendNext();
 protected:
     void changeEvent(QEvent *e) override;
     void closeEvent(QCloseEvent *e) override;

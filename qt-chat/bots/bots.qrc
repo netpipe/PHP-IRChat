@@ -1,0 +1,5 @@
+<RCC>
+  <qresource prefix="/bots">
+    <file>help_bot.py</file>
+  </qresource>
+</RCC>
