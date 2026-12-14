@@ -1,0 +1,19 @@
+/* EVOTE Chat - sample dark theme. Load it with "Load style...", or run: evote-chat --qss dark.qss
+   Copy it next to the program as style.qss to make it the default.
+   Widgets can be targeted by their object name from mainwindow.ui, e.g. #channelList, #messageView. */
+
+QWidget            { background: #1e2127; color: #d7dae0; font-size: 10pt; }
+QLineEdit, QTextEdit, QListWidget, QComboBox {
+                     background: #282c34; border: 1px solid #3a3f4b; border-radius: 4px; padding: 4px;
+                     selection-background-color: #3d6fb4; }
+QLineEdit:focus    { border-color: #5b8fd9; }
+QPushButton        { background: #3a3f4b; border: 1px solid #4b5263; border-radius: 4px; padding: 5px 14px; }
+QPushButton:hover  { background: #4b5263; }
+QPushButton:pressed{ background: #2c313a; }
+QCheckBox::indicator { width: 14px; height: 14px; }
+
+#titleLabel        { color: #e5c07b; }
+#channelList::item:selected, #userList::item:selected { background: #3d6fb4; color: #ffffff; }
+#messageView       { font-family: monospace; }
+#statusLabel       { color: #98a1b0; }
+QSplitter::handle  { background: #1e2127; width: 4px; }

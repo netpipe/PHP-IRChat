@@ -1,0 +1,11 @@
+/* EVOTE Chat - sample light theme (pick it in the Theme dropdown, or: evote-chat --qss light.qss) */
+QWidget            { background: #f6f7f9; color: #1f2328; font-size: 10pt; }
+QLineEdit, QTextEdit, QListWidget, QComboBox {
+                     background: #ffffff; border: 1px solid #c9ced6; border-radius: 4px; padding: 4px;
+                     selection-background-color: #2f6fd6; selection-color: #ffffff; }
+QLineEdit:focus    { border-color: #2f6fd6; }
+QPushButton        { background: #e9ecf1; border: 1px solid #c9ced6; border-radius: 4px; padding: 5px 14px; }
+QPushButton:hover  { background: #dde2ea; }
+#titleLabel        { color: #2f6fd6; }
+#channelList::item:selected, #userList::item:selected { background: #2f6fd6; color: #ffffff; }
+#statusLabel       { color: #5d6672; }
