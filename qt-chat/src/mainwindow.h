@@ -7,7 +7,7 @@
 namespace Ui { class MainWindow; }
 
 class QLineEdit; class QListWidget; class QTextEdit; class QLabel; class QCheckBox;
-class QStackedWidget; class QTimer; class QPushButton; class QApplication;
+class QTabWidget; class QTimer; class QPushButton; class QApplication;
 
 class MainWindow : public QWidget {
     Q_OBJECT
@@ -40,10 +40,11 @@ private:
     void refreshChannels();
     void selectActiveRow();
     void setStatus(const QString &s);
+    void setConnectedUi(bool connected);
 
     Ui::MainWindow *ui = nullptr;    // widgets come from mainwindow.ui (edit it in Qt Creator's designer)
     ChatApi api;
-    QStackedWidget *stack = nullptr;
+    QTabWidget *tabs = nullptr;      // tab 1 = Connect (login + settings), tab 2 = Chat
     // shortcuts to the .ui widgets (same object names as in mainwindow.ui)
     // login page
     QLineEdit *serverEdit = nullptr, *nickEdit = nullptr, *autojoinEdit = nullptr; QLabel *loginError = nullptr;

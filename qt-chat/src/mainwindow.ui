@@ -9,15 +9,16 @@
    <string>EVOTE Chat (Qt)</string>
   </property>
   <layout class="QVBoxLayout" name="rootLayout">
-   <property name="leftMargin"><number>0</number></property>
-   <property name="topMargin"><number>0</number></property>
-   <property name="rightMargin"><number>0</number></property>
-   <property name="bottomMargin"><number>0</number></property>
+   <property name="leftMargin"><number>6</number></property>
+   <property name="topMargin"><number>6</number></property>
+   <property name="rightMargin"><number>6</number></property>
+   <property name="bottomMargin"><number>6</number></property>
    <item>
-    <widget class="QStackedWidget" name="stack">
+    <widget class="QTabWidget" name="tabs">
      <property name="currentIndex"><number>0</number></property>
-     <!-- ===================== page 0: login ===================== -->
+     <!-- ===================== tab 1: connect (login + settings) ===================== -->
      <widget class="QWidget" name="loginPage">
+      <attribute name="title"><string>Connect</string></attribute>
       <layout class="QVBoxLayout" name="loginOuter">
        <item>
         <spacer name="loginTopSpacer">
@@ -115,8 +116,9 @@
        </item>
       </layout>
      </widget>
-     <!-- ===================== page 1: chat ===================== -->
+     <!-- ===================== tab 2: chat ===================== -->
      <widget class="QWidget" name="chatPage">
+      <attribute name="title"><string>Chat</string></attribute>
       <layout class="QVBoxLayout" name="chatLayout">
        <item>
         <layout class="QHBoxLayout" name="topBar">

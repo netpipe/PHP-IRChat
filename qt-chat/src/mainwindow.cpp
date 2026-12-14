@@ -16,7 +16,7 @@
 #include <QLabel>
 #include <QCheckBox>
 #include <QPushButton>
-#include <QStackedWidget>
+#include <QTabWidget>
 #include <QSplitter>
 #include <QTimer>
 #include <QJsonArray>
@@ -28,7 +28,7 @@
 MainWindow::MainWindow(QWidget *parent) : QWidget(parent), ui(new Ui::MainWindow), api(this) {
     ui->setupUi(this);
     // shortcuts so the rest of the code reads the same as before
-    stack = ui->stack;
+    tabs = ui->tabs;
     serverEdit = ui->serverEdit; nickEdit = ui->nickEdit; autojoinEdit = ui->autojoinEdit; loginError = ui->loginError;
     channelList = ui->channelList; userList = ui->userList; messageView = ui->messageView;
     input = ui->input; titleLabel = ui->titleLabel; statusLabel = ui->statusLabel; awayBox = ui->awayBox;
@@ -42,7 +42,7 @@ MainWindow::MainWindow(QWidget *parent) : QWidget(parent), ui(new Ui::MainWindow
 
     scanThemes();
     setupConnections();
-    stack->setCurrentIndex(0);
+    setConnectedUi(false);
 }
 
 MainWindow::~MainWindow() { delete ui; }
@@ -130,6 +130,17 @@ QStringList MainWindow::autojoinChannels() const {
     return out.mid(0, 10);   // stay well under the server's flood limit
 }
 
+// Chat tab is only usable while connected. Connecting jumps to it; disconnecting goes back to Connect.
+// While connected the Connect button is locked so you can't log in twice; the theme can still change.
+void MainWindow::setConnectedUi(bool connected) {
+    tabs->setTabEnabled(1, connected);
+    tabs->setTabText(1, connected && !api.nick().isEmpty() ? "Chat - " + api.nick() : "Chat");
+    ui->connectBtn->setEnabled(!connected);
+    ui->connectBtn->setText(connected ? "Connected" : "Connect");
+    serverEdit->setEnabled(!connected); nickEdit->setEnabled(!connected); autojoinEdit->setEnabled(!connected);
+    tabs->setCurrentIndex(connected ? 1 : 0);
+}
+
 void MainWindow::setStatus(const QString &s) { if (statusLabel) statusLabel->setText(s); }
 
 void MainWindow::doConnect() {
@@ -142,7 +153,7 @@ void MainWindow::doConnect() {
     lastId.clear();
     pmTabs.clear();
     active = "#lobby";
-    stack->setCurrentIndex(1);
+    setConnectedUi(true);       // enables the Chat tab and jumps to it
     // autojoin: /join each listed channel, then open the first one that worked
     QString first, failed;
     for (const QString &ch : autojoinChannels()) {
@@ -161,7 +172,7 @@ void MainWindow::doDisconnect() {
     if (pollTimer) pollTimer->stop();
     api.logout();
     messageView->clear(); channelList->clear(); userList->clear();
-    stack->setCurrentIndex(0);
+    setConnectedUi(false);
 }
 
 void MainWindow::refreshChannels() {
