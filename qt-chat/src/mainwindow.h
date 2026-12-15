@@ -48,6 +48,14 @@ private:
     void selectActiveRow();
     void setStatus(const QString &s);
     void setConnectedUi(bool connected);
+    // ---- connection watch / auto-reconnect ----
+    bool pollReply(const QJsonObject &r);   // false = no usable answer (offline / logged out)
+    void reconnect();                       // rejoin the channels we were in (log in again if needed)
+    void updateConnUi();
+    bool connLost = false;                  // the server stopped answering (or we were asleep / timed out)
+    bool reconnecting = false;
+    QStringList joinedChannels;             // channels we were in, from the last good refresh
+    class QElapsedTimer *lastOk = nullptr;  // time since the last answer from the server
 
     Ui::MainWindow *ui = nullptr;    // widgets come from mainwindow.ui (edit it in Qt Creator's designer)
     ChatApi api;

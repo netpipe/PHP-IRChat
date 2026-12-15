@@ -72,6 +72,17 @@ bool ChatApi::login(const QString &nick, QString &err) {
     return true;
 }
 
+void ChatApi::loginAsync(const QString &nick, std::function<void(bool, const QString &)> cb) {
+    postAsync("login", {{"nick", nick}}, [this, cb](const QJsonObject &r) {
+        if (r.contains("error")) { if (cb) cb(false, r.value("error").toString()); return; }
+        const QString tok = r.value("token").toString();
+        if (tok.isEmpty()) { if (cb) cb(false, "Server did not return a token"); return; }
+        m_token = tok;
+        m_nick = r.value("nick").toString();
+        if (cb) cb(true, QString());
+    });
+}
+
 void ChatApi::logout() { if (loggedIn()) post("logout", {}); m_token.clear(); m_nick.clear(); }
 
 QJsonObject ChatApi::state() { return post("state", {}); }

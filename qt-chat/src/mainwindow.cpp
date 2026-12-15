@@ -30,6 +30,7 @@
 #include <QTabWidget>
 #include <QSplitter>
 #include <QTimer>
+#include <QElapsedTimer>
 #include <QColor>
 #include <QFont>
 #include <QListWidgetItem>
@@ -229,11 +230,17 @@ void MainWindow::setConnectedUi(bool connected) {
 void MainWindow::setStatus(const QString &s) { if (statusLabel) statusLabel->setText(s); }
 
 void MainWindow::doConnect() {
+    if (api.loggedIn() && pollTimer && pollTimer->isActive()) { reconnect(); return; }   // "Reconnect now"
     QString url = serverEdit->text().trimmed(), nick = nickEdit->text().trimmed();
     if (url.isEmpty() || nick.isEmpty()) { loginError->setText("Enter a server URL and a nickname."); return; }
     api.setServer(url);
     QString err;
-    if (!api.login(nick, err)) { loginError->setText(err); return; }
+    if (!api.login(nick, err)) {
+        if (err.contains("in use"))
+            err += " - if that's you from a connection that just dropped, the server frees the nick within 60 seconds; try again in a minute.";
+        loginError->setText(err);
+        return;
+    }
     QSettings s; s.setValue("server", url); s.setValue("nick", nick); s.setValue("autojoin", autojoinEdit->text().trimmed());
     lastId.clear();
     pmTabs.clear();
@@ -251,11 +258,15 @@ void MainWindow::doConnect() {
     setStatus(failed.isEmpty() ? "" : "Could not autojoin: " + failed);
     if (!pollTimer) { pollTimer = new QTimer(this); connect(pollTimer, &QTimer::timeout, this, &MainWindow::doPoll); }
     pollTimer->start(2000);
+    connLost = false; reconnecting = false; joinedChannels.clear();
+    if (!lastOk) lastOk = new QElapsedTimer;
+    lastOk->start();
     if (bot->running()) botFetchBaseline();
 }
 
 void MainWindow::doDisconnect() {
     if (pollTimer) pollTimer->stop();
+    connLost = false; reconnecting = false; joinedChannels.clear();
     ++viewGen;
     api.logout();
     botBaseline = -1; botOutbox.clear(); botUnread.clear(); botSeen.clear(); botPmInFlight.clear();
@@ -405,7 +416,13 @@ void MainWindow::doPoll() {
     auto fetchState = [this, valid, ch]() {
         api.postAsync("state", {}, [this, valid, ch](const QJsonObject &st) {
             pollInFlight = false;
-            if (valid() && !st.contains("error")) { applyState(st); botCheckPms(st); }
+            if (!pollReply(st)) return;
+            if (connLost) { QTimer::singleShot(0, this, &MainWindow::reconnect); return; }   // back online: rejoin first
+            if (valid() && !st.contains("error")) {
+                applyState(st); botCheckPms(st);
+                joinedChannels.clear();
+                for (const QJsonValue &c : st.value("channels").toArray()) joinedChannels << c.toObject().value("name").toString();
+            }
             // nick list: right after a join/quit/timeout/nick/kick message, and every 5th poll anyway
             if (valid() && !ch.startsWith("@") && (usersDirty || ++usersPollCount >= 5)) {
                 usersDirty = false; usersPollCount = 0;
@@ -418,14 +435,104 @@ void MainWindow::doPoll() {
     auto fetchMessages = [this, ch, since, valid, fetchState]() {
         api.postAsync("messages", {{"channel", ch}, {"since", QString::number(since)}},
                       [this, valid, fetchState](const QJsonObject &m) {
+            if (!pollReply(m)) { pollInFlight = false; return; }
             if (valid() && !m.contains("error")) appendMessages(m.value("messages").toArray(), true);
             fetchState();
         });
     };
     if (ch.startsWith("@")) { fetchMessages(); return; }     // PMs have no channel_time
-    api.postAsync("channel_time", {{"channel", ch}}, [since, valid, fetchMessages, fetchState](const QJsonObject &ct) {
+    api.postAsync("channel_time", {{"channel", ch}}, [this, since, valid, fetchMessages, fetchState](const QJsonObject &ct) {
+        if (!pollReply(ct)) { pollInFlight = false; return; }
         if (valid() && !ct.contains("error") && ct.value("last_id").toVariant().toLongLong() > since) fetchMessages();
         else fetchState();
+    });
+}
+
+// ---- connection watch -------------------------------------------------------------------
+// Every background reply passes through here. No answer (network down, timeout, server down) marks the
+// connection as lost; the 2-second refresh keeps trying. When answers come back - or after a gap of more
+// than 45 s (computer asleep) - reconnect() rejoins the channels: after 60 s offline the server has
+// timed us out and removed us from them. If it no longer knows our login, we log in again.
+bool MainWindow::pollReply(const QJsonObject &r) {
+    const QString e = r.value("error").toString();
+    if (e.startsWith("Network error") || e.startsWith("Request timed out") || e.startsWith("Bad reply")) {
+        if (!connLost) { connLost = true; updateConnUi(); }
+        return false;
+    }
+    if (lastOk && lastOk->isValid() && lastOk->elapsed() > 45000) connLost = true;   // e.g. the computer was asleep
+    if (lastOk) lastOk->restart();
+    if (e == "Not logged in") {
+        connLost = true;
+        QTimer::singleShot(0, this, &MainWindow::reconnect);
+        return false;
+    }
+    return true;
+}
+
+void MainWindow::updateConnUi() {
+    if (!api.loggedIn()) return;
+    tabs->setTabText(1, "Chat - " + api.nick() + (connLost ? " (offline)" : ""));
+    ui->connectBtn->setEnabled(connLost);
+    ui->connectBtn->setText(connLost ? "Reconnect now" : "Connected");
+    if (connLost) setStatus(reconnecting ? "Reconnecting..." : "Connection lost - reconnecting automatically...");
+}
+
+void MainWindow::reconnect() {
+    if (reconnecting || !api.loggedIn() || !pollTimer || !pollTimer->isActive()) return;
+    reconnecting = true;
+    updateConnUi();
+    const QStringList want = joinedChannels.isEmpty() ? QStringList{active.startsWith("@") ? "#lobby" : active} : joinedChannels;
+    // step 3: rejoin what's missing, one /join at a time, then refresh everything
+    auto rejoin = std::make_shared<std::function<void(QStringList, QStringList)>>();
+    *rejoin = [this, rejoin](QStringList todo, QStringList done) {
+        if (todo.isEmpty()) {
+            api.postAsync("set_active", {{"channel", active}}, [this, done](const QJsonObject &) {
+                api.postAsync("state", {}, [this, done](const QJsonObject &st) {
+                    reconnecting = false;
+                    if (st.contains("error")) { updateConnUi(); return; }
+                    connLost = false;
+                    applyState(st);
+                    joinedChannels.clear();
+                    for (const QJsonValue &c : st.value("channels").toArray()) joinedChannels << c.toObject().value("name").toString();
+                    usersDirty = true;
+                    updateConnUi();
+                    setStatus(done.isEmpty() ? "Reconnected." : "Reconnected - rejoined " + done.join(", ") + ".");
+                    if (bot->running()) botLog("Reconnected to the server.");
+                });
+            });
+            return;
+        }
+        const QString ch = todo.takeFirst();
+        api.postAsync("send", {{"text", "/join " + ch}}, [rejoin, todo, done, ch](const QJsonObject &r) mutable {
+            if (!r.contains("error")) done << ch;
+            (*rejoin)(todo, done);
+        });
+    };
+    // step 2: which of our channels are we still in?
+    auto check = [this, want, rejoin](const QJsonObject &st) {
+        QSet<QString> have;
+        for (const QJsonValue &c : st.value("channels").toArray()) have.insert(c.toObject().value("name").toString());
+        QStringList missing;
+        for (const QString &ch : want) if (!have.contains(ch)) missing << ch;
+        (*rejoin)(missing, QStringList());
+    };
+    // step 1: are we still logged in?
+    api.postAsync("state", {}, [this, check](const QJsonObject &st) {
+        const QString e = st.value("error").toString();
+        if (e.startsWith("Network error") || e.startsWith("Request timed out") || e.startsWith("Bad reply")) {
+            reconnecting = false; updateConnUi(); return;            // still offline: the refresh tries again
+        }
+        if (e == "Not logged in") {                                  // server forgot us: log in again, same nick
+            api.loginAsync(api.nick().isEmpty() ? nickEdit->text().trimmed() : api.nick(), [this, check](bool ok, const QString &err) {
+                if (!ok) { reconnecting = false; updateConnUi(); setStatus("Reconnecting: " + err + " - trying again..."); return; }
+                api.postAsync("state", {}, [this, check](const QJsonObject &st2) {
+                    if (st2.contains("error")) { reconnecting = false; updateConnUi(); return; }
+                    check(st2);
+                });
+            });
+            return;
+        }
+        check(st);
     });
 }
 

@@ -25,6 +25,8 @@ public:
     using Callback = std::function<void(const QJsonObject &)>;
     void postAsync(const QString &action, const QJsonObject &params, Callback cb);
     bool login(const QString &nick, QString &err);
+    // non-blocking login (auto-reconnect); keeps the old token until the new one arrives
+    void loginAsync(const QString &nick, std::function<void(bool ok, const QString &err)> cb);
     void logout();
     QJsonObject state();
     QJsonObject messages(const QString &channel, qint64 since);
