@@ -41,6 +41,29 @@ const char *BotEngine::cbChannel(void *ctx) {
     return b->m_chanBuf.constData();
 }
 
+int BotEngine::cbFetch(void *ctx, const char *url, const char *handler) {
+    BotEngine *b = self(ctx);
+    if (!b->fetchFn) { minibot_set_error("fetch() is not available"); return -1; }
+    QString err;
+    int id = b->fetchFn(QString::fromUtf8(url), QString::fromUtf8(handler), b->m_replyTarget, err);
+    if (id <= 0) { minibot_set_error(err.toUtf8().constData()); return -1; }
+    return id;
+}
+
+void BotEngine::callHandler(const QString &handler, const QString &url, int status, const QString &text, const QString &replyTarget) {
+    if (!running()) return;
+    m_replyTarget = replyTarget;
+    QByteArray h = handler.toUtf8(), u = url.toUtf8(), t = text.toUtf8();
+    int rc = minibot_call(h.constData(), u.constData(), status, t.constData());
+    if (rc < 0) {
+        m_error = QString::fromUtf8(minibot_error());
+        emit output(handler + "() error: " + m_error, true);
+    } else if (rc == 1) {
+        emit output("fetch finished but " + handler + "() no longer exists", true);
+    }
+    m_replyTarget.clear();
+}
+
 bool BotEngine::start(const QString &script) {
     MiniBotHost h;
     h.ctx = this;
@@ -50,6 +73,7 @@ bool BotEngine::start(const QString &script) {
     h.is_away = &BotEngine::cbIsAway;
     h.my_nick = &BotEngine::cbNick;
     h.current_channel = &BotEngine::cbChannel;
+    h.fetch = &BotEngine::cbFetch;
     m_replyTarget.clear();
     QByteArray src = script.toUtf8();
     if (minibot_start(&h, src.constData()) < 0) {

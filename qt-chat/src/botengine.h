@@ -24,6 +24,12 @@ public:
     // What the script sees from my_nick(), current_channel(), is_away().
     std::function<QString()> nickFn, channelFn;
     std::function<bool()> awayFn;
+    // fetch(url, handler) from the script: return a request id > 0, or 0 and set err. The reply target
+    // (where send() goes) is handed over so the handler can answer in the same channel / PM later.
+    std::function<int(const QString &url, const QString &handler, const QString &replyTarget, QString &err)> fetchFn;
+
+    // Deliver a finished fetch: calls handler(url, status, text) with send() going to replyTarget.
+    void callHandler(const QString &handler, const QString &url, int status, const QString &text, const QString &replyTarget);
 
 signals:
     void output(const QString &line, bool isError);
@@ -37,6 +43,7 @@ private:
     static int cbIsAway(void *ctx);
     static const char *cbNick(void *ctx);
     static const char *cbChannel(void *ctx);
+    static int cbFetch(void *ctx, const char *url, const char *handler);
     static QString toTarget(const QString &t);
 
     QString m_error, m_replyTarget;

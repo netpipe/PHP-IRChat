@@ -14,12 +14,18 @@ typedef struct MiniBotHost {
     int         (*is_away)(void *ctx);
     const char *(*my_nick)(void *ctx);
     const char *(*current_channel)(void *ctx);
+    int         (*fetch)(void *ctx, const char *url, const char *handler);   /* >0 request id, else -1 (see error) */
 } MiniBotHost;
 
 /* Load (or reload) a script. 0 = ok, -1 = error (see minibot_error()). */
 int  minibot_start(const MiniBotHost *host, const char *script);
 /* Call on_message(channel, nick, text). 0 = ok or no handler, -1 = script error. */
 int  minibot_on_message(const char *channel, const char *nick, const char *text);
+/* Call a script function fn(a, b, c) with (str, int, str) - used for fetch() results.
+   0 = ok, 1 = no such function, -1 = script error. */
+int  minibot_call(const char *fn, const char *a, long long b, const char *c);
+/* The host sets this when its fetch callback refuses a request (shown as the script error). */
+void minibot_set_error(const char *msg);
 void minibot_stop(void);
 int  minibot_running(void);
 int  minibot_has_handler(void);

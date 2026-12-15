@@ -4,6 +4,13 @@
 #include <QPlainTextEdit>
 #include <QTextCursor>
 #include <QTextStream>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QHostInfo>
+#include <QHostAddress>
+#include <QUrl>
+#include <memory>
 #include <QApplication>
 #include <QFile>
 #include <QFileDialog>
@@ -23,6 +30,9 @@
 #include <QTabWidget>
 #include <QSplitter>
 #include <QTimer>
+#include <QColor>
+#include <QFont>
+#include <QListWidgetItem>
 #include <QJsonArray>
 #include <QDateTime>
 #include <QScrollBar>
@@ -315,18 +325,37 @@ void MainWindow::switchTo(const QString &channel) {
     if (!m.contains("error")) appendMessages(m.value("messages").toArray());
     if (!channel.startsWith("@")) {
         QJsonObject u = api.users(channel);
-        if (!u.contains("error")) {
-            userList->clear();
-            for (const QJsonValue &uv : u.value("users").toArray()) {
-                QJsonObject uo = uv.toObject();
-                QString prefix = uo.value("mode").toString() == "o" ? "@" : (uo.value("mode").toString() == "v" ? "+" : "");
-                QString away = uo.value("away").toInt() == 1 ? " (away)" : "";
-                userList->addItem(prefix + uo.value("nick").toString() + away);
-            }
-            QString topic = u.value("topic").toString();
-            titleLabel->setText(topic.isEmpty() ? channel : channel + "  -  " + topic);
-        }
+        if (!u.contains("error")) fillUsers(channel, u);
     }
+}
+
+// The nick list of the open channel. Also refreshed while you stay in the channel (see doPoll), so people
+// who join, quit or time out appear / disappear without switching channels.
+void MainWindow::fillUsers(const QString &channel, const QJsonObject &u) {
+    const QString keep = userList->currentItem() ? userList->currentItem()->text() : QString();
+    QStringList items;
+    for (const QJsonValue &uv : u.value("users").toArray()) {
+        QJsonObject uo = uv.toObject();
+        QString prefix = uo.value("mode").toString() == "o" ? "@" : (uo.value("mode").toString() == "v" ? "+" : "");
+        QString away = uo.value("away").toInt() == 1 ? " (away)" : "";
+        items << prefix + uo.value("nick").toString() + away;
+    }
+    QStringList now;
+    for (int i = 0; i < userList->count(); ++i) now << userList->item(i)->text();
+    if (now != items) {                                   // only touch the widget when something changed
+        userList->clear();
+        for (const QString &t : items) {
+            QListWidgetItem *it = new QListWidgetItem(t, userList);
+            if (t.endsWith(" (away)")) {                  // away: grey + italic
+                it->setForeground(QColor(140, 140, 150));
+                QFont f = it->font(); f.setItalic(true); it->setFont(f);
+                it->setToolTip("Away");
+            }
+        }
+        for (int i = 0; i < userList->count(); ++i) if (userList->item(i)->text() == keep) userList->setCurrentRow(i);
+    }
+    QString topic = u.value("topic").toString();
+    titleLabel->setText(topic.isEmpty() ? channel : channel + "  -  " + topic);
 }
 
 void MainWindow::appendMessages(const QJsonArray &msgs, bool live) {
@@ -340,7 +369,7 @@ void MainWindow::appendMessages(const QJsonArray &msgs, bool live) {
         QString content = m.value("content").toString().toHtmlEscaped();
         QString type = m.value("msg_type").toString();
         QString line;
-        if (type == "system") line = QString("<span style='color:#888'>[%1] %2</span>").arg(t, content);
+        if (type == "system") { line = QString("<span style='color:#888'>[%1] %2</span>").arg(t, content); if (live) usersDirty = true; }
         else if (type == "action") line = QString("[%1] <i>* %2 %3</i>").arg(t, nick.toHtmlEscaped(), content);
         else line = QString("[%1] &lt;<b>%2</b>&gt; %3").arg(t, nick.toHtmlEscaped(), content);
         messageView->append(line);
@@ -373,10 +402,17 @@ void MainWindow::doPoll() {
     const quint64 gen = viewGen;
     const qint64 since = lastId.value(ch, 0);
     auto valid = [this, gen]() { return !busy && gen == viewGen && api.loggedIn(); };
-    auto fetchState = [this, valid]() {
-        api.postAsync("state", {}, [this, valid](const QJsonObject &st) {
+    auto fetchState = [this, valid, ch]() {
+        api.postAsync("state", {}, [this, valid, ch](const QJsonObject &st) {
             pollInFlight = false;
             if (valid() && !st.contains("error")) { applyState(st); botCheckPms(st); }
+            // nick list: right after a join/quit/timeout/nick/kick message, and every 5th poll anyway
+            if (valid() && !ch.startsWith("@") && (usersDirty || ++usersPollCount >= 5)) {
+                usersDirty = false; usersPollCount = 0;
+                api.postAsync("users", {{"channel", ch}}, [this, valid, ch](const QJsonObject &u) {
+                    if (valid() && !u.contains("error")) fillUsers(ch, u);
+                });
+            }
         });
     };
     auto fetchMessages = [this, ch, since, valid, fetchState]() {
@@ -453,6 +489,16 @@ void MainWindow::onAwayToggled(bool on) {
     QScopedValueRollback<bool> guard(busy, true);
     QJsonObject r = api.setAway(on);
     setStatus(r.contains("error") ? r.value("error").toString() : (on ? "You are marked away." : ""));
+    refreshUsersNow();
+}
+
+// reload the nick list of the open channel now (after your own away change)
+void MainWindow::refreshUsersNow() {
+    if (!api.loggedIn() || active.startsWith("@")) return;
+    const QString ch = active; const quint64 gen = viewGen;
+    api.postAsync("users", {{"channel", ch}}, [this, ch, gen](const QJsonObject &u) {
+        if (gen == viewGen && !busy && !u.contains("error")) fillUsers(ch, u);
+    });
 }
 
 // =====================================================================================
@@ -477,9 +523,13 @@ void MainWindow::setupBot() {
         if (!api.loggedIn()) return;
         api.postAsync("set_away", {{"away", on ? "1" : "0"}}, [this, on](const QJsonObject &r) {
             if (r.contains("error")) botLog("set_away failed: " + r.value("error").toString(), true);
-            else { botLog(on ? "Away: on" : "Away: off"); setStatus(on ? "You are marked away (by the bot)." : ""); }
+            else { botLog(on ? "Away: on" : "Away: off"); setStatus(on ? "You are marked away (by the bot)." : ""); refreshUsersNow(); }
         });
     });
+    botNet = new QNetworkAccessManager(this);
+    bot->fetchFn = [this](const QString &url, const QString &handler, const QString &reply, QString &err) { return botFetch(url, handler, reply, err); };
+    ui->botAllowLocalBox->setChecked(QSettings().value("botAllowLocal", false).toBool());
+    connect(ui->botAllowLocalBox, &QCheckBox::toggled, this, [](bool on) { QSettings().setValue("botAllowLocal", on); });
     botSendTimer = new QTimer(this);
     botSendTimer->setInterval(1100);
     connect(botSendTimer, &QTimer::timeout, this, &MainWindow::botSendNext);
@@ -548,6 +598,7 @@ void MainWindow::botLog(const QString &line, bool error) {
 }
 
 void MainWindow::startBot() {
+    ++botGen;                 // downloads started by the previous script are dropped when they finish
     bot->stop();
     botOutbox.clear(); botSeen.clear(); botPmInFlight.clear(); botBaseline = -1;
     if (!bot->start(ui->botEditor->toPlainText())) {
@@ -566,6 +617,7 @@ void MainWindow::startBot() {
 }
 
 void MainWindow::stopBot(const QString &why) {
+    ++botGen;
     bot->stop();
     botOutbox.clear(); botSendTimer->stop(); botBaseline = -1;
     ui->botStatusLabel->setText("Stopped");
@@ -649,4 +701,82 @@ void MainWindow::botSendNext() {
     api.postAsync("send", params, [this, target](const QJsonObject &r) {
         if (r.contains("error")) botLog("Send to " + target + " failed: " + r.value("error").toString(), true);
     });
+}
+
+// ---- fetch(url, "handler") for bot scripts -------------------------------------------------------
+// Non-blocking: the script gets a request id at once; when the download ends the client calls
+// handler(url, status, text) (status = HTTP code, or 0 with the reason in text). Limits: http/https
+// only, 10 s timeout, 256 KB, 4 at a time, 30 per minute, redirects are not followed. Addresses on
+// this machine or the local network are refused unless "Allow local network" is ticked - otherwise
+// people in the chat could make your bot probe your router or other machines at home.
+static const int FETCH_TIMEOUT_MS = 10000;
+static const int FETCH_MAX_BYTES = 256 * 1024;
+
+bool MainWindow::isLocalAddress(const QHostAddress &in) {
+    QHostAddress a = in;
+    bool ok = false;
+    quint32 v4 = a.toIPv4Address(&ok);                           // also unwraps ::ffff:a.b.c.d
+    if (ok) a = QHostAddress(v4);
+    if (a.isLoopback() || a.isNull()) return true;
+    static const char *nets[] = { "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+                                  "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "255.255.255.255/32",
+                                  "::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8" };
+    for (const char *n : nets) {
+        QPair<QHostAddress, int> net = QHostAddress::parseSubnet(QString::fromLatin1(n));
+        if (a.protocol() == net.first.protocol() && a.isInSubnet(net)) return true;
+    }
+    return false;
+}
+
+int MainWindow::botFetch(const QString &url, const QString &handler, const QString &replyTarget, QString &err) {
+    QUrl u(url.trimmed());
+    if (!u.isValid() || (u.scheme() != "http" && u.scheme() != "https") || u.host().isEmpty()) { err = "fetch(): only http:// or https:// addresses"; return 0; }
+    if (botFetchActive >= 4) { err = "fetch(): 4 downloads are already running - wait for them"; return 0; }
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    while (!botFetchTimes.isEmpty() && botFetchTimes.first() < now - 60000) botFetchTimes.removeFirst();
+    if (botFetchTimes.size() >= 30) { err = "fetch(): limit is 30 downloads per minute"; return 0; }
+    botFetchTimes.append(now);
+    const int id = ++botFetchSeq;
+    const quint64 gen = botGen;
+    const bool allowLocal = ui->botAllowLocalBox->isChecked();
+    ++botFetchActive;
+    botLog(QString("fetch #%1 %2").arg(id).arg(u.toDisplayString()));
+
+    auto finish = [this, id, gen, handler, replyTarget, u](int status, const QString &text) {
+        --botFetchActive;
+        botLog(QString("fetch #%1 -> %2").arg(id).arg(status ? QString::number(status) : "failed: " + text), status == 0);
+        if (gen == botGen) bot->callHandler(handler, u.toString(), status, text, replyTarget);
+    };
+    // Resolve first and check every address the name points to. Deferred to the event loop, so a
+    // handler can never run while the script that called fetch() is still running.
+    QTimer::singleShot(0, this, [this, u, allowLocal, finish]() {
+    QHostInfo::lookupHost(u.host(), this, [this, u, allowLocal, finish](const QHostInfo &hi) {
+        if (hi.error() != QHostInfo::NoError || hi.addresses().isEmpty()) { finish(0, "could not resolve " + u.host()); return; }
+        if (!allowLocal) {
+            for (const QHostAddress &a : hi.addresses())
+                if (isLocalAddress(a)) { finish(0, "blocked: " + u.host() + " is on this machine or the local network (tick \"Allow local network\" in the Bot tab to allow it)"); return; }
+        }
+        QNetworkRequest req(u);
+        req.setHeader(QNetworkRequest::UserAgentHeader, "EVOTE-Chat-Bot");
+        req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+        QNetworkReply *reply = botNet->get(req);
+        auto body = std::make_shared<QByteArray>();
+        auto tooBig = std::make_shared<bool>(false), timedOut = std::make_shared<bool>(false);
+        connect(reply, &QNetworkReply::readyRead, reply, [reply, body, tooBig]() {
+            body->append(reply->readAll());
+            if (body->size() > FETCH_MAX_BYTES) { *tooBig = true; reply->abort(); }
+        });
+        QTimer::singleShot(FETCH_TIMEOUT_MS, reply, [reply, timedOut]() { if (reply->isRunning()) { *timedOut = true; reply->abort(); } });
+        connect(reply, &QNetworkReply::finished, this, [reply, body, tooBig, timedOut, finish]() {
+            if (!*tooBig && reply->bytesAvailable()) body->append(reply->readAll());
+            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            if (*tooBig) finish(0, QString("too large (over %1 KB)").arg(FETCH_MAX_BYTES / 1024));
+            else if (*timedOut) finish(0, "timed out");
+            else if (status == 0) finish(0, reply->errorString());
+            else finish(status, QString::fromUtf8(*body));
+            reply->deleteLater();
+        });
+    });
+    });
+    return id;
 }

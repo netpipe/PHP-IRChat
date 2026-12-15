@@ -66,6 +66,25 @@ static PyObject *b_my_nick(PyObject *args) {
     return PyUnicode_FromString(n ? n : "");
 }
 
+static char g_fetch_err[300];
+void minibot_set_error(const char *msg) { snprintf(g_fetch_err, sizeof(g_fetch_err), "%s", msg ? msg : "error"); }
+
+/* fetch(url, "handler") - starts a download and returns at once; later the host calls
+   handler(url, status, text). status = HTTP code, or 0 if it failed (text = the reason). */
+static PyObject *b_fetch(PyObject *args) {
+    const char *url = PyMini_ArgCount(args) == 2 ? str_arg(args, 0) : NULL;
+    const char *handler = PyMini_ArgCount(args) == 2 ? str_arg(args, 1) : NULL;
+    if (!url || !handler || !handler[0]) { PyMini_SetError("fetch(url, \"handler_name\") takes two strings"); return NULL; }
+    PyObject *h = PyMini_GetGlobal(handler);
+    if (!h) { PyMini_SetError("fetch(): define the handler function before calling fetch()"); return NULL; }
+    Py_DecRef(h);
+    if (!g_host.fetch) { PyMini_SetError("fetch() is not available"); return NULL; }
+    g_fetch_err[0] = 0;
+    int id = g_host.fetch(g_host.ctx, url, handler);
+    if (id <= 0) { PyMini_SetError(g_fetch_err[0] ? g_fetch_err : "fetch() refused"); return NULL; }
+    return PyLong_FromLongLong(id);
+}
+
 static PyObject *b_current_channel(PyObject *args) {
     (void)args;
     const char *c = g_host.current_channel ? g_host.current_channel(g_host.ctx) : "";
@@ -94,6 +113,7 @@ int minibot_start(const MiniBotHost *host, const char *script) {
     PyMini_AddFunction("is_away", b_is_away);
     PyMini_AddFunction("my_nick", b_my_nick);
     PyMini_AddFunction("current_channel", b_current_channel);
+    PyMini_AddFunction("fetch", b_fetch);
     g_running = 1;
     PyMini_ResetSteps();
     if (PyMini_RunString(script ? script : "") < 0) {
@@ -125,6 +145,24 @@ int minibot_on_message(const char *channel, const char *nick, const char *text) 
         PyMini_AppendArg(args, s);
         Py_DecRef(s);
     }
+    PyMini_SetLimits(BOT_STEPS_MESSAGE, BOT_MAX_DEPTH);
+    PyMini_ResetSteps();
+    PyObject *r = PyObject_CallObject(f, args);
+    int rc = 0;
+    if (!r) { keep_error(); rc = -1; } else Py_DecRef(r);
+    Py_DecRef(args);
+    Py_DecRef(f);
+    return rc;
+}
+
+int minibot_call(const char *fn, const char *a, long long b, const char *c) {
+    if (!g_running || !fn) return 1;
+    PyObject *f = PyMini_GetGlobal(fn);
+    if (!f) return 1;
+    PyObject *args = PyMini_NewArgs();
+    PyObject *x = PyUnicode_FromString(a ? a : ""); PyMini_AppendArg(args, x); Py_DecRef(x);
+    x = PyLong_FromLongLong(b); PyMini_AppendArg(args, x); Py_DecRef(x);
+    x = PyUnicode_FromString(c ? c : ""); PyMini_AppendArg(args, x); Py_DecRef(x);
     PyMini_SetLimits(BOT_STEPS_MESSAGE, BOT_MAX_DEPTH);
     PyMini_ResetSteps();
     PyObject *r = PyObject_CallObject(f, args);

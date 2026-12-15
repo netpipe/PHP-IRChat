@@ -197,6 +197,12 @@
           </widget>
          </item>
          <item>
+          <widget class="QCheckBox" name="botAllowLocalBox">
+           <property name="text"><string>Allow local network</string></property>
+           <property name="toolTip"><string>Let fetch() reach this computer and your local network (localhost, 192.168.x.x, 10.x.x.x ...). Off by default: people in the chat could otherwise make your bot probe your router or other machines.</string></property>
+          </widget>
+         </item>
+         <item>
           <widget class="QLabel" name="botStatusLabel">
            <property name="sizePolicy">
             <sizepolicy hsizetype="Expanding" vsizetype="Preferred"><horstretch>1</horstretch><verstretch>0</verstretch></sizepolicy>
@@ -246,7 +252,7 @@
        <item>
         <widget class="QLabel" name="botHelpLabel">
          <property name="wordWrap"><bool>true</bool></property>
-         <property name="text"><string>Write def on_message(channel, nick, text) - it runs for each new message from others (the channel you are viewing, and private messages as "@nick"). Call send(text) to reply, send_to(target, text), set_away(1/0), is_away(), my_nick(), current_channel(), print().</string></property>
+         <property name="text"><string>Write def on_message(channel, nick, text) - it runs for each new message from others (the channel you are viewing, and private messages as "@nick"). Call send(text) to reply, send_to(target, text), set_away(1/0), is_away(), my_nick(), current_channel(), print(), and fetch(url, "handler") to download a web page - handler(url, status, text) is called when it arrives.</string></property>
         </widget>
        </item>
       </layout>

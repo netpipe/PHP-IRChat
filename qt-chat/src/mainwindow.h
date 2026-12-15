@@ -39,6 +39,8 @@ public:
     void scanThemes();   // (re)fill the Theme dropdown
 private:
     void switchTo(const QString &channel);
+    void fillUsers(const QString &channel, const QJsonObject &u);
+    void refreshUsersNow();
     void fetchActive();
     void appendMessages(const QJsonArray &msgs, bool live = false);   // live = new (not history) -> also to the bot
     void refreshChannels();
@@ -65,6 +67,8 @@ private:
     QSet<QString> pmTabs;           // PM conversations open this session (persist even when read)
     bool busy = false;           // a user action (blocking API calls) is running
     bool pollInFlight = false;   // the async background refresh is waiting for replies
+    bool usersDirty = false;     // a join/quit/timeout message arrived: refresh the nick list
+    int usersPollCount = 0;
     quint64 viewGen = 0;         // bumped on every channel switch / connect, so late poll replies are dropped
     QSystemTrayIcon *tray = nullptr;
     QMap<QString, int> lastUnread;   // to notify (tray balloon) when a new PM arrives while hidden
@@ -82,6 +86,13 @@ private:
     QSet<QString> botPmInFlight;
     QList<QPair<QString, QString>> botOutbox;   // queued bot messages: (target, text)
     QTimer *botSendTimer = nullptr;
+    // fetch() for bot scripts
+    class QNetworkAccessManager *botNet = nullptr;
+    int botFetchSeq = 0, botFetchActive = 0;
+    QList<qint64> botFetchTimes;          // start times in the last minute (rate limit)
+    quint64 botGen = 0;                   // bumped when the bot (re)starts/stops: late results are dropped
+    int botFetch(const QString &url, const QString &handler, const QString &replyTarget, QString &err);
+    static bool isLocalAddress(const class QHostAddress &a);
     void setupBot();
     void startBot();
     void stopBot(const QString &why);
