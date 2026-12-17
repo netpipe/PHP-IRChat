@@ -63,6 +63,7 @@ MainWindow::MainWindow(QWidget *parent) : QWidget(parent), ui(new Ui::MainWindow
     nickEdit->setText(s.value("nick").toString());
     autojoinEdit->setText(s.value("autojoin").toString());
     ui->trayBox->setChecked(s.value("tray", false).toBool());
+    ui->joinDefaultBox->setChecked(s.value("joinDefault", true).toBool());
 
     scanThemes();
     setupTray();
@@ -235,13 +236,14 @@ void MainWindow::doConnect() {
     if (url.isEmpty() || nick.isEmpty()) { loginError->setText("Enter a server URL and a nickname."); return; }
     api.setServer(url);
     QString err;
-    if (!api.login(nick, err)) {
+    if (!api.login(nick, err, ui->joinDefaultBox->isChecked())) {
         if (err.contains("in use"))
             err += " - if that's you from a connection that just dropped, the server frees the nick within 60 seconds; try again in a minute.";
         loginError->setText(err);
         return;
     }
     QSettings s; s.setValue("server", url); s.setValue("nick", nick); s.setValue("autojoin", autojoinEdit->text().trimmed());
+    s.setValue("joinDefault", ui->joinDefaultBox->isChecked());
     lastId.clear();
     pmTabs.clear();
     active = "#lobby";
@@ -254,7 +256,10 @@ void MainWindow::doConnect() {
         if (first.isEmpty()) first = r.value("switch_channel").toString(ch);
     }
     refreshChannels();
-    switchTo(first.isEmpty() ? "#lobby" : first);
+    if (first.isEmpty())
+        for (int i = 0; i < channelList->count() && first.isEmpty(); ++i)
+            if (!channelList->item(i)->text().startsWith("@")) first = channelList->item(i)->text();
+    switchTo(first);                 // "" = not in any channel yet
     setStatus(failed.isEmpty() ? "" : "Could not autojoin: " + failed);
     if (!pollTimer) { pollTimer = new QTimer(this); connect(pollTimer, &QTimer::timeout, this, &MainWindow::doPoll); }
     pollTimer->start(2000);
@@ -329,6 +334,12 @@ void MainWindow::switchTo(const QString &channel) {
     selectActiveRow();
     messageView->clear();
     userList->clear();
+    if (channel.isEmpty()) {         // not in any channel (no default channel / none joined)
+        titleLabel->setText("No channel");
+        messageView->append("<span style='color:#888'>You're not in a channel. Type /join #name to join or create one, "
+                            "or /list to see the channels.</span>");
+        return;
+    }
     api.setActive(channel);
     lastId[channel] = 0;
     // load history + users
@@ -391,6 +402,7 @@ void MainWindow::appendMessages(const QJsonArray &msgs, bool live) {
 }
 
 void MainWindow::fetchActive() {
+    if (active.isEmpty()) return;
     // for a channel, check channel_time first (cheap) and only pull messages when there is something
     // new; for a PM there is no channel_time, so fetch directly since the last id we have.
     if (!active.startsWith("@")) {
@@ -424,7 +436,7 @@ void MainWindow::doPoll() {
                 for (const QJsonValue &c : st.value("channels").toArray()) joinedChannels << c.toObject().value("name").toString();
             }
             // nick list: right after a join/quit/timeout/nick/kick message, and every 5th poll anyway
-            if (valid() && !ch.startsWith("@") && (usersDirty || ++usersPollCount >= 5)) {
+            if (valid() && !ch.isEmpty() && !ch.startsWith("@") && (usersDirty || ++usersPollCount >= 5)) {
                 usersDirty = false; usersPollCount = 0;
                 api.postAsync("users", {{"channel", ch}}, [this, valid, ch](const QJsonObject &u) {
                     if (valid() && !u.contains("error")) fillUsers(ch, u);
@@ -440,6 +452,7 @@ void MainWindow::doPoll() {
             fetchState();
         });
     };
+    if (ch.isEmpty()) { fetchState(); return; }              // no channel: just the channel list / PMs
     if (ch.startsWith("@")) { fetchMessages(); return; }     // PMs have no channel_time
     api.postAsync("channel_time", {{"channel", ch}}, [this, since, valid, fetchMessages, fetchState](const QJsonObject &ct) {
         if (!pollReply(ct)) { pollInFlight = false; return; }
@@ -481,7 +494,8 @@ void MainWindow::reconnect() {
     if (reconnecting || !api.loggedIn() || !pollTimer || !pollTimer->isActive()) return;
     reconnecting = true;
     updateConnUi();
-    const QStringList want = joinedChannels.isEmpty() ? QStringList{active.startsWith("@") ? "#lobby" : active} : joinedChannels;
+    const QStringList want = !joinedChannels.isEmpty() ? joinedChannels
+                           : ((active.isEmpty() || active.startsWith("@")) ? QStringList() : QStringList{active});
     // step 3: rejoin what's missing, one /join at a time, then refresh everything
     auto rejoin = std::make_shared<std::function<void(QStringList, QStringList)>>();
     *rejoin = [this, rejoin](QStringList todo, QStringList done) {
@@ -529,7 +543,7 @@ void MainWindow::reconnect() {
                     if (st2.contains("error")) { reconnecting = false; updateConnUi(); return; }
                     check(st2);
                 });
-            });
+            }, ui->joinDefaultBox->isChecked());
             return;
         }
         check(st);
@@ -554,6 +568,7 @@ void MainWindow::onSend() {
     QScopedValueRollback<bool> guard(busy, true);
     QString text = input->text();
     if (text.trimmed().isEmpty()) { input->clear(); return; }
+    if (active.isEmpty() && !text.trimmed().startsWith("/")) { setStatus("You're not in a channel - type /join #name first."); return; }
     input->clear();
     QJsonObject r = api.send(text);
     if (r.contains("error")) { setStatus("Error: " + r.value("error").toString()); input->setText(text); return; }
@@ -601,7 +616,7 @@ void MainWindow::onAwayToggled(bool on) {
 
 // reload the nick list of the open channel now (after your own away change)
 void MainWindow::refreshUsersNow() {
-    if (!api.loggedIn() || active.startsWith("@")) return;
+    if (!api.loggedIn() || active.isEmpty() || active.startsWith("@")) return;
     const QString ch = active; const quint64 gen = viewGen;
     api.postAsync("users", {{"channel", ch}}, [this, ch, gen](const QJsonObject &u) {
         if (gen == viewGen && !busy && !u.contains("error")) fillUsers(ch, u);

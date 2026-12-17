@@ -62,9 +62,9 @@ void ChatApi::postAsync(const QString &action, const QJsonObject &params, Callba
     });
 }
 
-bool ChatApi::login(const QString &nick, QString &err) {
+bool ChatApi::login(const QString &nick, QString &err, bool joinDefault) {
     m_token.clear();
-    QJsonObject r = post("login", {{"nick", nick}});
+    QJsonObject r = post("login", {{"nick", nick}, {"join_default", joinDefault ? "1" : "0"}});
     if (r.contains("error")) { err = r.value("error").toString(); return false; }
     m_token = r.value("token").toString();
     m_nick = r.value("nick").toString();
@@ -72,8 +72,8 @@ bool ChatApi::login(const QString &nick, QString &err) {
     return true;
 }
 
-void ChatApi::loginAsync(const QString &nick, std::function<void(bool, const QString &)> cb) {
-    postAsync("login", {{"nick", nick}}, [this, cb](const QJsonObject &r) {
+void ChatApi::loginAsync(const QString &nick, std::function<void(bool, const QString &)> cb, bool joinDefault) {
+    postAsync("login", {{"nick", nick}, {"join_default", joinDefault ? "1" : "0"}}, [this, cb](const QJsonObject &r) {
         if (r.contains("error")) { if (cb) cb(false, r.value("error").toString()); return; }
         const QString tok = r.value("token").toString();
         if (tok.isEmpty()) { if (cb) cb(false, "Server did not return a token"); return; }

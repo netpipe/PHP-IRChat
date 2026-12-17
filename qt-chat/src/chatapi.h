@@ -24,9 +24,10 @@ public:
     // when the reply arrives (or with {"error":...} on failure / timeout).
     using Callback = std::function<void(const QJsonObject &)>;
     void postAsync(const QString &action, const QJsonObject &params, Callback cb);
-    bool login(const QString &nick, QString &err);
+    // joinDefault = let the server put us in its default channel (#lobby unless changed there)
+    bool login(const QString &nick, QString &err, bool joinDefault = true);
     // non-blocking login (auto-reconnect); keeps the old token until the new one arrives
-    void loginAsync(const QString &nick, std::function<void(bool ok, const QString &err)> cb);
+    void loginAsync(const QString &nick, std::function<void(bool ok, const QString &err)> cb, bool joinDefault = true);
     void logout();
     QJsonObject state();
     QJsonObject messages(const QString &channel, qint64 since);

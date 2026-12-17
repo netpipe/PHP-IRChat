@@ -60,25 +60,32 @@
             </item>
             <item row="2" column="1">
              <widget class="QLineEdit" name="autojoinEdit">
-              <property name="placeholderText"><string>#lobby,#dev,#evote</string></property>
+              <property name="placeholderText"><string>#dev,#evote</string></property>
               <property name="toolTip"><string>Channels to join after connecting, separated by commas or spaces. The first one is opened.</string></property>
              </widget>
             </item>
-            <item row="3" column="0">
+            <item row="3" column="1">
+             <widget class="QCheckBox" name="joinDefaultBox">
+              <property name="text"><string>Join the server's default channel</string></property>
+              <property name="checked"><bool>true</bool></property>
+              <property name="toolTip"><string>On login the server puts you in its default channel (DEFAULT_CHANNEL in its index.php, normally #lobby). Untick to join only your Autojoin channels - or none, and /join what you want.</string></property>
+             </widget>
+            </item>
+            <item row="4" column="0">
              <widget class="QLabel" name="themeLabel"><property name="text"><string>Theme:</string></property></widget>
             </item>
-            <item row="3" column="1">
+            <item row="4" column="1">
              <widget class="QComboBox" name="themeBox">
               <property name="toolTip"><string>Stylesheets (*.qss) found in the themes/ and styles/ folders next to the program</string></property>
              </widget>
             </item>
-            <item row="4" column="1">
+            <item row="5" column="1">
              <widget class="QCheckBox" name="trayBox">
               <property name="text"><string>Minimize and close to tray</string></property>
               <property name="toolTip"><string>Minimizing or closing the window hides it to the menu bar / system tray icon instead. Use the tray icon to show it again or quit.</string></property>
              </widget>
             </item>
-            <item row="5" column="0" colspan="2">
+            <item row="6" column="0" colspan="2">
              <layout class="QHBoxLayout" name="loginButtons">
               <item>
                <widget class="QPushButton" name="connectBtn"><property name="text"><string>Connect</string></property></widget>
@@ -91,13 +98,13 @@
               </item>
              </layout>
             </item>
-            <item row="6" column="0" colspan="2">
+            <item row="7" column="0" colspan="2">
              <widget class="QLabel" name="loginError">
               <property name="styleSheet"><string notr="true">color:#c0392b</string></property>
               <property name="wordWrap"><bool>true</bool></property>
              </widget>
             </item>
-            <item row="7" column="0" colspan="2">
+            <item row="8" column="0" colspan="2">
              <widget class="QLabel" name="loginHint">
               <property name="text"><string>Connects to a PHP-IRChat server through its HTTP API.</string></property>
               <property name="wordWrap"><bool>true</bool></property>

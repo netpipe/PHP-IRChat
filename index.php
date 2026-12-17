@@ -3,6 +3,10 @@ session_start();
 
 define('DB_FILE', __DIR__ . '/chat.db');
 define('POLL_INTERVAL', 2000);
+// Channel everyone joins on login ('' = none: users start without a channel and /join what they want).
+// A client can also skip it by logging in with join_default=0 (the Qt client has a tick box for that).
+define('DEFAULT_CHANNEL', '#lobby');
+define('DEFAULT_TOPIC', 'Welcome to the lobby');
 
 // ---- privacy / limits config (tune to taste) --------------------------------
 define('MSG_MAX_LEN', 2000);          // longest message accepted
@@ -98,12 +102,12 @@ try {
     )');
     
     $stmt = $db->prepare('SELECT id FROM channels WHERE name = ?');
-    $stmt->bindValue(1, '#lobby', SQLITE3_TEXT);
+    $stmt->bindValue(1, DEFAULT_CHANNEL, SQLITE3_TEXT);
     $result = $stmt->execute();
-    if (!$result->fetchArray()) {
+    if (DEFAULT_CHANNEL !== '' && !$result->fetchArray()) {
         $stmt = $db->prepare('INSERT INTO channels (name, topic, created_at) VALUES (?, ?, ?)');
-        $stmt->bindValue(1, '#lobby', SQLITE3_TEXT);
-        $stmt->bindValue(2, 'Welcome to the lobby', SQLITE3_TEXT);
+        $stmt->bindValue(1, DEFAULT_CHANNEL, SQLITE3_TEXT);
+        $stmt->bindValue(2, DEFAULT_TOPIC, SQLITE3_TEXT);
         $stmt->bindValue(3, time(), SQLITE3_INTEGER);
         $stmt->execute();
     }
@@ -196,7 +200,7 @@ function pruneMessages() {
     removeEmptyChannels();
 }
 
-// Remove channels nobody is in (unless registered or #lobby), and expire registered channels that
+// Remove channels nobody is in (unless registered or the default channel), and expire registered channels that
 // have had no activity for REGISTER_EXPIRE_DAYS. Deletes the channel's messages and membership too.
 function removeEmptyChannels() {
     global $db;
@@ -206,7 +210,7 @@ function removeEmptyChannels() {
     $rows = [];
     while ($r = $res->fetchArray(SQLITE3_ASSOC)) $rows[] = $r;
     foreach ($rows as $r) {
-        if ($r['name'] === '#lobby') continue;                       // the lobby is never removed
+        if (DEFAULT_CHANNEL !== '' && $r['name'] === DEFAULT_CHANNEL) continue;   // the default channel is never removed
         $cnt = $db->querySingle('SELECT COUNT(*) FROM channel_members WHERE channel_id = ' . (int)$r['id']);
         $lastTs = (int)$db->querySingle('SELECT MAX(timestamp) FROM messages WHERE channel_id = ' . (int)$r['id']);
         if ($lastTs === 0) $lastTs = (int)$r['created_at'];
@@ -311,16 +315,23 @@ switch ($action) {
         $st = $db->prepare('UPDATE users SET token = ? WHERE id = ?');
         $st->bindValue(1, $token, SQLITE3_TEXT); $st->bindValue(2, $userId, SQLITE3_INTEGER); $st->execute();
         
-        // Join lobby
-        $lobby = getChannel('#lobby');
-        $stmt = $db->prepare('INSERT OR IGNORE INTO channel_members (channel_id, user_id, joined_at) VALUES (?, ?, ?)');
-        $stmt->bindValue(1, $lobby['id'], SQLITE3_INTEGER);
-        $stmt->bindValue(2, $userId, SQLITE3_INTEGER);
-        $stmt->bindValue(3, time(), SQLITE3_INTEGER);
-        $stmt->execute();
+        // Join the default channel (none if DEFAULT_CHANNEL is '' or the client sent join_default=0)
+        $joinDefault = DEFAULT_CHANNEL !== '' && ($_POST['join_default'] ?? '1') !== '0';
+        $lobby = $joinDefault ? getChannel(DEFAULT_CHANNEL) : null;
+        if ($lobby) {
+            $_SESSION['active_channel'] = DEFAULT_CHANNEL;
+            $stmt = $db->prepare('INSERT OR IGNORE INTO channel_members (channel_id, user_id, joined_at) VALUES (?, ?, ?)');
+            $stmt->bindValue(1, $lobby['id'], SQLITE3_INTEGER);
+            $stmt->bindValue(2, $userId, SQLITE3_INTEGER);
+            $stmt->bindValue(3, time(), SQLITE3_INTEGER);
+            $stmt->execute();
         
-        systemMessage($lobby['id'], "$nick has joined #lobby");
-        respond(['success' => true, 'user_id' => $userId, 'nick' => $nick, 'token' => $token]);
+            systemMessage($lobby['id'], "$nick has joined " . DEFAULT_CHANNEL);
+        } else {
+            unset($_SESSION['active_channel']);
+        }
+        respond(['success' => true, 'user_id' => $userId, 'nick' => $nick, 'token' => $token,
+                 'default_channel' => DEFAULT_CHANNEL, 'joined_default' => (bool)$lobby]);
         break;
     
     case 'logout':
@@ -334,6 +345,8 @@ switch ($action) {
                 systemMessage($row['channel_id'], $user['nick'] . ' has quit');
             }
             $db->exec("DELETE FROM channel_members WHERE user_id = $userId");
+            // fully logged out: the nick is free again at once and the API token stops working
+            $db->exec("UPDATE users SET last_active = 0, token = NULL WHERE id = " . (int)$userId);
         }
         session_destroy();
         respond(['success' => true]);
@@ -381,7 +394,7 @@ switch ($action) {
         respond([
             'user' => $user,
             'channels' => $channels,
-            'active_channel' => $_SESSION['active_channel'] ?? ($channels[0]['name'] ?? '#lobby'),
+            'active_channel' => $_SESSION['active_channel'] ?? ($channels[0]['name'] ?? DEFAULT_CHANNEL),
             'unread_pms' => $pms,
             'max_id' => (int)$db->querySingle('SELECT MAX(id) FROM messages')   // newest message id anywhere (bots start from here)
         ]);
@@ -506,7 +519,7 @@ switch ($action) {
         }
         
         // optional "channel": send to that channel / @pm_nick without changing the active one (used by bots)
-        $activeChannel = trim($_POST['channel'] ?? '') !== '' ? trim($_POST['channel']) : ($_SESSION['active_channel'] ?? '#lobby');
+        $activeChannel = trim($_POST['channel'] ?? '') !== '' ? trim($_POST['channel']) : ($_SESSION['active_channel'] ?? DEFAULT_CHANNEL);
         if (strpos($activeChannel, '@pm_') === 0) {
             $targetNick = substr($activeChannel, 4);
             $target = getUserByNick($targetNick);
@@ -554,7 +567,7 @@ function handleCommand($userId, $text) {
     $rest = implode(' ', array_slice($args, 1));
     $allArgs = implode(' ', $args);   // the full text after the command (fixes /me, /topic, /quit dropping the first word)
     $user = getUser($userId);
-    $activeChannel = $_SESSION['active_channel'] ?? '#lobby';
+    $activeChannel = $_SESSION['active_channel'] ?? DEFAULT_CHANNEL;
     
     switch ($cmd) {
         case 'join':
@@ -601,7 +614,7 @@ function handleCommand($userId, $text) {
                 $stmt = $db->prepare('SELECT name FROM channels c JOIN channel_members cm ON cm.channel_id = c.id WHERE cm.user_id = ? LIMIT 1');
                 $stmt->bindValue(1, $userId, SQLITE3_INTEGER);
                 $row = $stmt->execute()->fetchArray(SQLITE3_ASSOC);
-                $_SESSION['active_channel'] = $row ? $row['name'] : '#lobby';
+                $_SESSION['active_channel'] = $row ? $row['name'] : '';       // left the last channel: no channel
             }
             return ['success' => true, 'switch_channel' => $_SESSION['active_channel']];
         case 'nick':
@@ -706,7 +719,7 @@ function handleCommand($userId, $text) {
             if (strpos($activeChannel, '@pm_') === 0) return ['error' => 'No channels in PMs'];
             $channel = getChannel($activeChannel);
             if (!$channel) return ['error' => 'Not in a channel'];
-            if ($channel['name'] === '#lobby') return ['error' => 'Cannot drop #lobby'];
+            if ($channel['name'] === DEFAULT_CHANNEL) return ['error' => 'Cannot drop the default channel ' . DEFAULT_CHANNEL];
             if (getMemberMode($channel['id'], $userId) !== 'o') return ['error' => 'Only operators can drop a channel'];
             if (!$channel['registered']) return ['error' => $channel['name'] . ' is not registered'];
             $db->exec("UPDATE channels SET registered = 0, pass_hash = '' WHERE id = " . (int)$channel['id']);
@@ -848,7 +861,7 @@ function handleCommand($userId, $text) {
         <div id="main-area">
             <div id="header">
                 <div>
-                    <span id="channel-name">#lobby</span>
+                    <span id="channel-name"><?= htmlspecialchars(DEFAULT_CHANNEL) ?></span>
                     <span id="channel-topic"></span>
                 </div>
                 <div id="user-info">
@@ -869,7 +882,8 @@ function handleCommand($userId, $text) {
     <script>
         const POLL_INTERVAL = <?= POLL_INTERVAL ?>;
         let currentUser = null;
-        let activeChannel = '#lobby';
+        const DEFAULT_CHANNEL = <?= json_encode(DEFAULT_CHANNEL) ?>;
+        let activeChannel = DEFAULT_CHANNEL;
         let channels = [];
         
         let pmTabs = [];
@@ -1003,7 +1017,7 @@ function handleCommand($userId, $text) {
             delete unreadPms[nick];
             delete pmLastIds[nick];
             if (activeChannel === '@pm_' + nick) {
-                setActiveChannel(channels.length > 0 ? channels[0].name : '#lobby');
+                setActiveChannel(channels.length > 0 ? channels[0].name : DEFAULT_CHANNEL);
             } else {
                 renderChannelList();
             }
@@ -1187,6 +1201,14 @@ function handleCommand($userId, $text) {
                     document.getElementById('messages-container').innerHTML = '';
                     if (activeChannel.startsWith('@pm_')) pmLastIds[activeChannel.substring(4)] = 0;
                     else channelLastIds[activeChannel] = 0;
+                    await refreshState();
+                } else if (result.switch_channel === '') {       // left the last channel
+                    activeChannel = '';
+                    document.getElementById('channel-name').textContent = 'No channel';
+                    document.getElementById('channel-topic').textContent = '';
+                    document.getElementById('user-list').innerHTML = '';
+                    document.getElementById('messages-container').innerHTML =
+                        '<div class="message message-system">You are not in a channel. Type /join #name to join or create one.</div>';
                     await refreshState();
                 } else if (result.nick) {
                     currentUser.nick = result.nick;
