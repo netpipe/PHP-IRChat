@@ -262,7 +262,7 @@ void MainWindow::doConnect() {
     switchTo(first);                 // "" = not in any channel yet
     setStatus(failed.isEmpty() ? "" : "Could not autojoin: " + failed);
     if (!pollTimer) { pollTimer = new QTimer(this); connect(pollTimer, &QTimer::timeout, this, &MainWindow::doPoll); }
-    pollTimer->start(2000);
+    pollTimer->start(10000);
     connLost = false; reconnecting = false; joinedChannels.clear();
     if (!lastOk) lastOk = new QElapsedTimer;
     lastOk->start();
@@ -558,7 +558,7 @@ void MainWindow::changeEvent(QEvent *e) {
         QTimer::singleShot(0, this, [this]() { if (isMinimized()) hideToTray(); });
     if (e->type() == QEvent::WindowStateChange && pollTimer && pollTimer->isActive()) {
         if (isMinimized()) pollTimer->setInterval(10000);
-        else if (pollTimer->interval() != 2000) { pollTimer->setInterval(2000); QTimer::singleShot(0, this, &MainWindow::doPoll); }
+        else if (pollTimer->interval() != 5000) { pollTimer->setInterval(5000); QTimer::singleShot(0, this, &MainWindow::doPoll); }
     }
     QWidget::changeEvent(e);
 }

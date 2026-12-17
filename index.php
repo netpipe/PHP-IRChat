@@ -239,6 +239,14 @@ function apiUserId() {
     }
     return $_SESSION['user_id'] ?? null;
 }
+// Private messages are not kept once someone leaves: nicks have no password, so whoever logs in with that
+// nick next gets the same account - and must not be able to read the previous person's private messages.
+function wipePrivateMessages($db, $userId) {
+    $db->exec('DELETE FROM messages WHERE channel_id IS NULL AND (from_user = ' . (int)$userId . ' OR to_user = ' . (int)$userId . ')');
+}
+// online = active in the last 60 seconds (the same rule the timeout uses)
+function isOnline($user) { return $user && (int)$user['last_active'] > time() - 60; }
+
 function cleanupStaleUsers($db, $timeoutSeconds = 60) {
     $cutoff = time() - $timeoutSeconds;
     
@@ -263,6 +271,7 @@ function cleanupStaleUsers($db, $timeoutSeconds = 60) {
         $stmt3->bindValue(1, $userId, SQLITE3_INTEGER);
         $stmt3->execute();
         
+        wipePrivateMessages($db, $userId);
         // Mark user as fully inactive (set last_active to 0 so we don't re-process)
         $stmt4 = $db->prepare('UPDATE users SET last_active = 0 WHERE id = ?');
         $stmt4->bindValue(1, $userId, SQLITE3_INTEGER);
@@ -294,8 +303,9 @@ switch ($action) {
             if ($existingUser['last_active'] > time() - 60) {
                 respond(['error' => 'Nickname is currently in use']);
             }
-            // User timed out or quit — reactivate their account
+            // User timed out or quit — reactivate their account (without the previous person's private messages)
             $userId = $existingUser['id'];
+            wipePrivateMessages($db, $userId);
             $stmt = $db->prepare('UPDATE users SET last_active = ? WHERE id = ?');
             $stmt->bindValue(1, time(), SQLITE3_INTEGER);
             $stmt->bindValue(2, $userId, SQLITE3_INTEGER);
@@ -345,6 +355,7 @@ switch ($action) {
                 systemMessage($row['channel_id'], $user['nick'] . ' has quit');
             }
             $db->exec("DELETE FROM channel_members WHERE user_id = $userId");
+            wipePrivateMessages($db, $userId);
             // fully logged out: the nick is free again at once and the API token stops working
             $db->exec("UPDATE users SET last_active = 0, token = NULL WHERE id = " . (int)$userId);
         }
@@ -524,6 +535,7 @@ switch ($action) {
             $targetNick = substr($activeChannel, 4);
             $target = getUserByNick($targetNick);
             if (!$target) respond(['error' => 'User not found']);
+            if (!isOnline($target)) respond(['error' => $target['nick'] . ' is not online (private messages are not kept for people who left)']);
             addMessage(null, $userId, $target['id'], 'pm', $text);
             respond(['success' => true]);
         } else {
@@ -642,6 +654,7 @@ function handleCommand($userId, $text) {
             $toUser = getUserByNick($toNick);
             if (!$toUser) return ['error' => 'User not found'];
             if ($toUser['id'] == $userId) return ['error' => 'Cannot message yourself'];
+            if (!isOnline($toUser)) return ['error' => $toUser['nick'] . ' is not online (private messages are not kept for people who left)'];
             addMessage(null, $userId, $toUser['id'], 'pm', $body);
             $pmChannel = '@pm_' . $toUser['nick'];
             $_SESSION['active_channel'] = $pmChannel;
@@ -730,6 +743,7 @@ function handleCommand($userId, $text) {
             if (strpos($activeChannel, '@pm_') === 0) {
                 $target = getUserByNick(substr($activeChannel, 4));
                 if (!$target) return ['error' => 'User not found'];
+                if (!isOnline($target)) return ['error' => $target['nick'] . ' is not online (private messages are not kept for people who left)'];
                 addMessage(null, $userId, $target['id'], 'action', $allArgs);
                 return ['success' => true];
             }
