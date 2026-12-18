@@ -85,6 +85,23 @@ static PyObject *b_fetch(PyObject *args) {
     return PyLong_FromLongLong(id);
 }
 
+/* run(cmd, "handler") - runs a system command in the background (only when the user allowed it in the
+   Bot tab) and returns at once; later the host calls handler(cmd, exit_code, output).
+   exit_code -1 = could not start / timed out (output = the reason). */
+static PyObject *b_run(PyObject *args) {
+    const char *cmd = PyMini_ArgCount(args) == 2 ? str_arg(args, 0) : NULL;
+    const char *handler = PyMini_ArgCount(args) == 2 ? str_arg(args, 1) : NULL;
+    if (!cmd || !cmd[0] || !handler || !handler[0]) { PyMini_SetError("run(command, \"handler_name\") takes two strings"); return NULL; }
+    PyObject *h = PyMini_GetGlobal(handler);
+    if (!h) { PyMini_SetError("run(): define the handler function before calling run()"); return NULL; }
+    Py_DecRef(h);
+    if (!g_host.run) { PyMini_SetError("run() is not available"); return NULL; }
+    g_fetch_err[0] = 0;
+    int id = g_host.run(g_host.ctx, cmd, handler);
+    if (id <= 0) { PyMini_SetError(g_fetch_err[0] ? g_fetch_err : "run() refused"); return NULL; }
+    return PyLong_FromLongLong(id);
+}
+
 static PyObject *b_current_channel(PyObject *args) {
     (void)args;
     const char *c = g_host.current_channel ? g_host.current_channel(g_host.ctx) : "";
@@ -114,6 +131,7 @@ int minibot_start(const MiniBotHost *host, const char *script) {
     PyMini_AddFunction("my_nick", b_my_nick);
     PyMini_AddFunction("current_channel", b_current_channel);
     PyMini_AddFunction("fetch", b_fetch);
+    PyMini_AddFunction("run", b_run);
     g_running = 1;
     PyMini_ResetSteps();
     if (PyMini_RunString(script ? script : "") < 0) {

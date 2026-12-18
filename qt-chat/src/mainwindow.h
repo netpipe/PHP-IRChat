@@ -109,7 +109,19 @@ private:
     void botDeliver(const QString &chanKey, const QJsonObject &m);
     void botCheckPms(const QJsonObject &st);
     void botSendNext();
+    // ---- milestone 1 ----
+    int botRun(const QString &cmd, const QString &handler, const QString &replyTarget, QString &err);
+    int botRunSeq = 0, botRunActive = 0;
+    QList<qint64> botRunTimes;
+    QStringList sentHistory;                 // up / down arrow in the input box
+    int historyPos = 0;
+    QString historyDraft;
+    QMap<QString, QString> chanKeys;         // channel passwords we know (Autojoin #chan:pw, typed or asked)
+    bool motdOpen = false;
+    bool askMotd(const QString &text);       // "I agree" (true) / "Leave" (false)
+    QString joinCommand(const QString &channel) const;   // "/join #chan" + its password if we know it
 protected:
+    bool eventFilter(QObject *obj, QEvent *e) override;
     void changeEvent(QEvent *e) override;
     void closeEvent(QCloseEvent *e) override;
 };

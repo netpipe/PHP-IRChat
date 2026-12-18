@@ -31,6 +31,10 @@
 #include <QSplitter>
 #include <QTimer>
 #include <QElapsedTimer>
+#include <QMessageBox>
+#include <QInputDialog>
+#include <QProcess>
+#include <QKeyEvent>
 #include <QColor>
 #include <QFont>
 #include <QListWidgetItem>
@@ -82,6 +86,7 @@ void MainWindow::setupConnections() {
     connect(ui->themeBox, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &MainWindow::onThemeChosen);
     connect(ui->sendBtn, &QPushButton::clicked, this, &MainWindow::onSend);
     connect(input, &QLineEdit::returnPressed, this, &MainWindow::onSend);
+    input->installEventFilter(this);
     connect(channelList, &QListWidget::itemClicked, this, &MainWindow::onChannelClicked);
     connect(userList, &QListWidget::itemDoubleClicked, this, &MainWindow::onUserDoubleClicked);
     connect(awayBox, &QCheckBox::toggled, this, &MainWindow::onAwayToggled);
@@ -148,14 +153,44 @@ void MainWindow::onPickStyle() {
 }
 
 // "#a, #b c" -> ["#a","#b","#c"]: commas or spaces, '#' added if missing, duplicates dropped.
+// Autojoin entries: "#chan" or "#chan:password" (the password is remembered for that channel)
 QStringList MainWindow::autojoinChannels() const {
     QStringList out;
     for (QString c : autojoinEdit->text().split(QRegExp("[,\\s]+"), QString::SkipEmptyParts)) {
-        c = c.trimmed().toLower();
+        c = c.trimmed();
+        QString pw;
+        const int colon = c.indexOf(':');
+        if (colon > 0) { pw = c.mid(colon + 1); c = c.left(colon); }
+        c = c.toLower();
         if (!c.startsWith("#")) c.prepend("#");
+        if (!pw.isEmpty()) const_cast<MainWindow *>(this)->chanKeys[c] = pw;
         if (c.length() > 1 && !out.contains(c)) out << c;
     }
     return out.mid(0, 10);   // stay well under the server's flood limit
+}
+
+QString MainWindow::joinCommand(const QString &channel) const {
+    const QString pw = chanKeys.value(channel.toLower());
+    return "/join " + channel + (pw.isEmpty() ? QString() : " " + pw);
+}
+
+// The message of the day must be accepted on this server: "I agree" or "Leave".
+bool MainWindow::askMotd(const QString &text) {
+    if (motdOpen) return false;
+    motdOpen = true;
+    QMessageBox box(this);
+    box.setWindowTitle("Message of the day");
+    box.setIcon(QMessageBox::Information);
+    box.setText(text.toHtmlEscaped().replace("\n", "<br>"));
+    box.setTextFormat(Qt::RichText);
+    QPushButton *agree = box.addButton("I agree", QMessageBox::AcceptRole);
+    box.addButton("Leave", QMessageBox::RejectRole);
+    box.setDefaultButton(agree);
+    box.exec();
+    motdOpen = false;
+    const bool ok = box.clickedButton() == agree;
+    if (ok) api.post("accept_motd", {});
+    return ok;
 }
 
 // ---- tray (menu bar on macOS, system tray on Windows/Linux) ----
@@ -242,6 +277,11 @@ void MainWindow::doConnect() {
         loginError->setText(err);
         return;
     }
+    if (api.lastLogin.value("motd_pending").toBool() && !askMotd(api.lastLogin.value("motd").toString())) {
+        api.logout();                                   // "Leave"
+        loginError->setText("You need to accept the message of the day to chat on this server.");
+        return;
+    }
     QSettings s; s.setValue("server", url); s.setValue("nick", nick); s.setValue("autojoin", autojoinEdit->text().trimmed());
     s.setValue("joinDefault", ui->joinDefaultBox->isChecked());
     lastId.clear();
@@ -251,7 +291,7 @@ void MainWindow::doConnect() {
     // autojoin: /join each listed channel, then open the first one that worked
     QString first, failed;
     for (const QString &ch : autojoinChannels()) {
-        QJsonObject r = api.send("/join " + ch);
+        QJsonObject r = api.send(joinCommand(ch));
         if (r.contains("error")) { failed += (failed.isEmpty() ? "" : ", ") + ch + " (" + r.value("error").toString() + ")"; continue; }
         if (first.isEmpty()) first = r.value("switch_channel").toString(ch);
     }
@@ -260,9 +300,15 @@ void MainWindow::doConnect() {
         for (int i = 0; i < channelList->count() && first.isEmpty(); ++i)
             if (!channelList->item(i)->text().startsWith("@")) first = channelList->item(i)->text();
     switchTo(first);                 // "" = not in any channel yet
+    const QString motd = api.lastLogin.value("motd").toString();
+    if (!motd.isEmpty() && !api.lastLogin.value("motd_must_accept").toBool()) {
+        const QStringList ml = motd.split('\n');
+        for (int i = 0; i < ml.size(); ++i)
+            messageView->append(QString("<span style='color:#4a9'>%1%2</span>").arg(i == 0 ? "* MOTD: " : "&nbsp;&nbsp;", ml[i].toHtmlEscaped()));
+    }
     setStatus(failed.isEmpty() ? "" : "Could not autojoin: " + failed);
     if (!pollTimer) { pollTimer = new QTimer(this); connect(pollTimer, &QTimer::timeout, this, &MainWindow::doPoll); }
-    pollTimer->start(10000);
+    pollTimer->start(2000);
     connLost = false; reconnecting = false; joinedChannels.clear();
     if (!lastOk) lastOk = new QElapsedTimer;
     lastOk->start();
@@ -301,6 +347,13 @@ void MainWindow::applyState(const QJsonObject &st) {
                                   QString("%1 unread - click to open").arg(it.value()), QSystemTrayIcon::Information, 5000);
     }
     lastUnread = unread;
+    if (st.value("motd_pending").toBool() && !motdOpen) {
+        const QString text = st.value("motd").toString();
+        QTimer::singleShot(0, this, [this, text]() {     // outside the poll callback
+            if (motdOpen || !api.loggedIn()) return;
+            if (!askMotd(text)) doDisconnect();
+        });
+    }
     channelList->blockSignals(true);
     channelList->clear();
     for (const QJsonValue &c : st.value("channels").toArray())
@@ -391,7 +444,8 @@ void MainWindow::appendMessages(const QJsonArray &msgs, bool live) {
         QString content = m.value("content").toString().toHtmlEscaped();
         QString type = m.value("msg_type").toString();
         QString line;
-        if (type == "system") { line = QString("<span style='color:#888'>[%1] %2</span>").arg(t, content); if (live) usersDirty = true; }
+        if (type == "clear") { messageView->clear(); line = QString("<span style='color:#888'>[%1] %2</span>").arg(t, content); }
+        else if (type == "system") { line = QString("<span style='color:#888'>[%1] %2</span>").arg(t, content); if (live) usersDirty = true; }
         else if (type == "action") line = QString("[%1] <i>* %2 %3</i>").arg(t, nick.toHtmlEscaped(), content);
         else line = QString("[%1] &lt;<b>%2</b>&gt; %3").arg(t, nick.toHtmlEscaped(), content);
         messageView->append(line);
@@ -517,7 +571,7 @@ void MainWindow::reconnect() {
             return;
         }
         const QString ch = todo.takeFirst();
-        api.postAsync("send", {{"text", "/join " + ch}}, [rejoin, todo, done, ch](const QJsonObject &r) mutable {
+        api.postAsync("send", {{"text", joinCommand(ch)}}, [rejoin, todo, done, ch](const QJsonObject &r) mutable {
             if (!r.contains("error")) done << ch;
             (*rejoin)(todo, done);
         });
@@ -558,7 +612,7 @@ void MainWindow::changeEvent(QEvent *e) {
         QTimer::singleShot(0, this, [this]() { if (isMinimized()) hideToTray(); });
     if (e->type() == QEvent::WindowStateChange && pollTimer && pollTimer->isActive()) {
         if (isMinimized()) pollTimer->setInterval(10000);
-        else if (pollTimer->interval() != 5000) { pollTimer->setInterval(5000); QTimer::singleShot(0, this, &MainWindow::doPoll); }
+        else if (pollTimer->interval() != 2000) { pollTimer->setInterval(2000); QTimer::singleShot(0, this, &MainWindow::doPoll); }
     }
     QWidget::changeEvent(e);
 }
@@ -570,8 +624,32 @@ void MainWindow::onSend() {
     if (text.trimmed().isEmpty()) { input->clear(); return; }
     if (active.isEmpty() && !text.trimmed().startsWith("/")) { setStatus("You're not in a channel - type /join #name first."); return; }
     input->clear();
+    if (sentHistory.isEmpty() || sentHistory.last() != text) sentHistory << text;
+    if (sentHistory.size() > 100) sentHistory.removeFirst();
+    historyPos = sentHistory.size(); historyDraft.clear();
     QJsonObject r = api.send(text);
-    if (r.contains("error")) { setStatus("Error: " + r.value("error").toString()); input->setText(text); return; }
+    if (r.value("motd_required").toBool()) {
+        input->setText(text);
+        if (askMotd(r.value("motd").toString())) setStatus("Thanks - you can chat now.");
+        else doDisconnect();
+        return;
+    }
+    if (r.contains("needs_password")) {               // channel password: ask, then try again
+        const QString ch = r.value("needs_password").toString();
+        bool ok = false;
+        const QString pw = QInputDialog::getText(this, "Channel password", ch + " needs a password:", QLineEdit::Password, QString(), &ok);
+        if (!ok || pw.isEmpty()) { setStatus("Not joined: " + ch + " needs a password."); return; }
+        r = api.send("/join " + ch + " " + pw);
+        if (r.contains("error")) { setStatus("Error: " + r.value("error").toString()); return; }
+        chanKeys[ch] = pw;
+    } else if (r.contains("error")) { setStatus("Error: " + r.value("error").toString()); input->setText(text); return; }
+    // what you type yourself (not /commands, not the bot's own messages) also goes to your bot
+    if (bot && bot->running() && ui->botSelfBox->isChecked() && !text.trimmed().startsWith("/") && !active.isEmpty())
+        bot->deliver(active.startsWith("@pm_") ? "@" + active.mid(4) : active, api.nick(), text, active);
+    {   // "/join #chan password" typed by hand: remember it (reconnect / rejoin)
+        const QStringList w = text.trimmed().split(QRegExp("\\s+"));
+        if (w.size() >= 3 && w[0].toLower() == "/join") chanKeys[(w[1].startsWith('#') ? w[1] : "#" + w[1]).toLower()] = w.mid(2).join(' ');
+    }
     setStatus("");
     if (r.contains("list")) {               // /help, /who, /list output
         for (const QJsonValue &l : r.value("list").toArray())
@@ -650,6 +728,13 @@ void MainWindow::setupBot() {
     });
     botNet = new QNetworkAccessManager(this);
     bot->fetchFn = [this](const QString &url, const QString &handler, const QString &reply, QString &err) { return botFetch(url, handler, reply, err); };
+    bot->runFn = [this](const QString &cmd, const QString &handler, const QString &reply, QString &err) { return botRun(cmd, handler, reply, err); };
+    ui->botAllowCmdBox->setChecked(QSettings().value("botAllowCmd", false).toBool());
+    ui->botSelfBox->setChecked(QSettings().value("botSelf", true).toBool());
+    connect(ui->botSelfBox, &QCheckBox::toggled, this, [](bool on) { QSettings().setValue("botSelf", on); });
+    ui->botCmdAllowEdit->setText(QSettings().value("botCmdAllow").toString());
+    connect(ui->botCmdAllowEdit, &QLineEdit::textChanged, this, [](const QString &t) { QSettings().setValue("botCmdAllow", t); });
+    connect(ui->botAllowCmdBox, &QCheckBox::toggled, this, [](bool on) { QSettings().setValue("botAllowCmd", on); });
     ui->botAllowLocalBox->setChecked(QSettings().value("botAllowLocal", false).toBool());
     connect(ui->botAllowLocalBox, &QCheckBox::toggled, this, [](bool on) { QSettings().setValue("botAllowLocal", on); });
     botSendTimer = new QTimer(this);
@@ -899,6 +984,107 @@ int MainWindow::botFetch(const QString &url, const QString &handler, const QStri
             reply->deleteLater();
         });
     });
+    });
+    return id;
+}
+
+
+// ---- up / down arrow in the input box: go through what you sent before ----------------------
+bool MainWindow::eventFilter(QObject *obj, QEvent *e) {
+    if (obj == input && e->type() == QEvent::KeyPress) {
+        QKeyEvent *k = static_cast<QKeyEvent *>(e);
+        if ((k->key() == Qt::Key_Up || k->key() == Qt::Key_Down) && !sentHistory.isEmpty()) {
+            if (historyPos >= sentHistory.size()) historyDraft = input->text();
+            historyPos = k->key() == Qt::Key_Up ? qMax(0, historyPos - 1) : qMin(sentHistory.size(), historyPos + 1);
+            input->setText(historyPos >= sentHistory.size() ? historyDraft : sentHistory[historyPos]);
+            input->end(false);
+            return true;
+        }
+    }
+    return QWidget::eventFilter(obj, e);
+}
+
+// ---- run(cmd, handler) for bot scripts: a system command in the background ----------------------
+// Only when "Allow system commands" is ticked. At most 2 at a time and 20 a minute, 60 s each, the first
+// 64 KB of output (stdout + stderr). handler(cmd, exit_code, output); exit_code -1 = didn't start / timed out.
+// "prog arg 'two words' \"x y\"" -> [prog, arg, two words, x y]  (no shell, no variables, no ; | &)
+static QStringList splitArgs(const QString &cmd) {
+    QStringList out; QString cur; QChar quote; bool any = false;
+    for (QChar c : cmd) {
+        if (!quote.isNull()) { if (c == quote) quote = QChar(); else cur += c; continue; }
+        if (c == '\'' || c == '"') { quote = c; any = true; continue; }
+        if (c.isSpace()) { if (any || !cur.isEmpty()) out << cur; cur.clear(); any = false; continue; }
+        cur += c;
+    }
+    if (any || !cur.isEmpty()) out << cur;
+    return out;
+}
+
+int MainWindow::botRun(const QString &cmd, const QString &handler, const QString &replyTarget, QString &err) {
+    static const int RUN_TIMEOUT_MS = 60000, RUN_MAX_BYTES = 64 * 1024;
+    if (!ui->botAllowCmdBox->isChecked()) { err = "run(): system commands are off - tick \"Allow system commands\" in the Bot tab"; return 0; }
+    if (botRunActive >= 2) { err = "run(): 2 commands are already running - wait for them"; return 0; }
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    while (!botRunTimes.isEmpty() && botRunTimes.first() < now - 60000) botRunTimes.removeFirst();
+    if (botRunTimes.size() >= 20) { err = "run(): limit is 20 commands per minute"; return 0; }
+    botRunTimes.append(now);
+    const int id = ++botRunSeq;
+    const quint64 gen = botGen;
+    ++botRunActive;
+    botLog(QString("run #%1 %2").arg(id).arg(cmd));
+    auto finish = [this, id, gen, handler, replyTarget, cmd](int code, const QString &out) {
+        --botRunActive;
+        botLog(QString("run #%1 -> exit %2").arg(id).arg(code), code != 0);
+        if (gen == botGen) bot->callHandler(handler, cmd, code, out, replyTarget);
+    };
+    // deferred, so the handler never runs while the script that called run() is still running
+    // allowed-commands list: only those programs, started directly (no shell, arguments passed as they are)
+    QStringList allowed = ui->botCmdAllowEdit->text().split(QRegExp("[,\\s]+"), QString::SkipEmptyParts);
+    QStringList argv;
+    if (!allowed.isEmpty()) {
+        argv = splitArgs(cmd);
+        if (argv.isEmpty() || !allowed.contains(argv.first())) {
+            --botRunActive; botRunTimes.removeLast(); --botRunSeq;
+            err = "run(): '" + (argv.isEmpty() ? cmd : argv.first()) + "' is not in the allowed commands (" + allowed.join(", ") + ")";
+            return 0;
+        }
+    }
+    QTimer::singleShot(0, this, [this, cmd, argv, finish]() {
+        QProcess *p = new QProcess(this);
+        p->setProcessChannelMode(QProcess::MergedChannels);
+        auto out = std::make_shared<QByteArray>();
+        auto truncated = std::make_shared<bool>(false), timedOut = std::make_shared<bool>(false), done = std::make_shared<bool>(false);
+        connect(p, &QProcess::readyRead, p, [p, out, truncated]() {
+            const QByteArray chunk = p->readAll();
+            if (out->size() < RUN_MAX_BYTES) out->append(chunk.left(RUN_MAX_BYTES - out->size()));
+            if (out->size() >= RUN_MAX_BYTES && !chunk.isEmpty()) *truncated = true;
+        });
+        auto end = [p, out, truncated, timedOut, done, finish](int code, const QString &why) {
+            if (*done) return;
+            *done = true;
+            QString text = QString::fromUtf8(*out);
+            if (*truncated) text += "\n[output cut at 64 KB]";
+            if (!why.isEmpty()) text = why + (text.isEmpty() ? QString() : "\n" + text);
+            finish(code, text);
+            p->deleteLater();
+        };
+        connect(p, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+                [p, timedOut, end](int code, QProcess::ExitStatus st) {
+            if (*timedOut) end(-1, "timed out after 60 s");
+            else end(st == QProcess::CrashExit ? -1 : code, st == QProcess::CrashExit ? "the command crashed" : QString());
+        });
+        connect(p, &QProcess::errorOccurred, this, [p, end](QProcess::ProcessError e) {
+            if (e == QProcess::FailedToStart) end(-1, "could not start: " + p->errorString());
+        });
+        QTimer::singleShot(RUN_TIMEOUT_MS, p, [p, timedOut]() { if (p->state() != QProcess::NotRunning) { *timedOut = true; p->kill(); } });
+        if (!argv.isEmpty()) p->start(argv.first(), argv.mid(1));     // allowed list: no shell
+        else {
+#ifdef Q_OS_WIN
+            p->start("cmd.exe", {"/c", cmd});
+#else
+            p->start("/bin/sh", {"-c", cmd});
+#endif
+        }
     });
     return id;
 }

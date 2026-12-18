@@ -28,7 +28,11 @@ public:
     // (where send() goes) is handed over so the handler can answer in the same channel / PM later.
     std::function<int(const QString &url, const QString &handler, const QString &replyTarget, QString &err)> fetchFn;
 
+    // run(cmd, handler) from the script: same contract as fetchFn (request id > 0, or 0 and err).
+    std::function<int(const QString &cmd, const QString &handler, const QString &replyTarget, QString &err)> runFn;
+
     // Deliver a finished fetch: calls handler(url, status, text) with send() going to replyTarget.
+    // (run() results use it too: handler(cmd, exit_code, output).)
     void callHandler(const QString &handler, const QString &url, int status, const QString &text, const QString &replyTarget);
 
 signals:
@@ -44,6 +48,7 @@ private:
     static const char *cbNick(void *ctx);
     static const char *cbChannel(void *ctx);
     static int cbFetch(void *ctx, const char *url, const char *handler);
+    static int cbRun(void *ctx, const char *cmd, const char *handler);
     static QString toTarget(const QString &t);
 
     QString m_error, m_replyTarget;

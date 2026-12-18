@@ -15,6 +15,7 @@ typedef struct MiniBotHost {
     const char *(*my_nick)(void *ctx);
     const char *(*current_channel)(void *ctx);
     int         (*fetch)(void *ctx, const char *url, const char *handler);   /* >0 request id, else -1 (see error) */
+    int         (*run)(void *ctx, const char *cmd, const char *handler);     /* system command; >0 id, else -1 */
 } MiniBotHost;
 
 /* Load (or reload) a script. 0 = ok, -1 = error (see minibot_error()). */

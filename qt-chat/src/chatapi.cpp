@@ -68,6 +68,7 @@ bool ChatApi::login(const QString &nick, QString &err, bool joinDefault) {
     if (r.contains("error")) { err = r.value("error").toString(); return false; }
     m_token = r.value("token").toString();
     m_nick = r.value("nick").toString();
+    lastLogin = r;
     if (m_token.isEmpty()) { err = "Server did not return a token (update the PHP side)."; return false; }
     return true;
 }
@@ -79,6 +80,7 @@ void ChatApi::loginAsync(const QString &nick, std::function<void(bool, const QSt
         if (tok.isEmpty()) { if (cb) cb(false, "Server did not return a token"); return; }
         m_token = tok;
         m_nick = r.value("nick").toString();
+        lastLogin = r;
         if (cb) cb(true, QString());
     });
 }

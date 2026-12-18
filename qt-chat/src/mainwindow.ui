@@ -210,6 +210,12 @@
           </widget>
          </item>
          <item>
+          <widget class="QCheckBox" name="botAllowCmdBox">
+           <property name="text"><string>Allow system commands</string></property>
+           <property name="toolTip"><string>Let the script run programs on this computer with run(command, "handler"). Off by default. Only use fixed commands in your script - never put text from the chat into a command, or anyone in the chat could run anything on your computer.</string></property>
+          </widget>
+         </item>
+         <item>
           <widget class="QLabel" name="botStatusLabel">
            <property name="sizePolicy">
             <sizepolicy hsizetype="Expanding" vsizetype="Preferred"><horstretch>1</horstretch><verstretch>0</verstretch></sizepolicy>
@@ -234,6 +240,26 @@
          </item>
          <item>
           <widget class="QPushButton" name="botSaveBtn"><property name="text"><string>Save as...</string></property></widget>
+         </item>
+        </layout>
+       </item>
+       <item>
+        <layout class="QHBoxLayout" name="botOptionsBar">
+         <item>
+          <widget class="QCheckBox" name="botSelfBox">
+           <property name="text"><string>Bot sees what I type</string></property>
+           <property name="checked"><bool>true</bool></property>
+           <property name="toolTip"><string>Messages you type yourself (like !away or !back) are passed to the bot too, with your own nick. Messages the bot sends are never passed back to it, so it can't loop.</string></property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QLabel" name="botCmdAllowLabel"><property name="text"><string>Allowed commands:</string></property></widget>
+         </item>
+         <item>
+          <widget class="QLineEdit" name="botCmdAllowEdit">
+           <property name="placeholderText"><string>e.g. uptime, date, df   (empty = any command)</string></property>
+           <property name="toolTip"><string>Programs run() may start, separated by commas or spaces. When set, commands run WITHOUT a shell, so tricks like "uptime; rm -rf ~" can't work: the program must be in this list and everything after it is passed as plain arguments. Empty = any command through the system shell (only with "Allow system commands" ticked).</string></property>
+          </widget>
          </item>
         </layout>
        </item>

@@ -7,6 +7,12 @@ define('POLL_INTERVAL', 2000);
 // A client can also skip it by logging in with join_default=0 (the Qt client has a tick box for that).
 define('DEFAULT_CHANNEL', '#lobby');
 define('DEFAULT_TOPIC', 'Welcome to the lobby');
+// Message of the day / disclaimer, shown on login (web chat + Qt client). A motd.txt next to this file
+// overrides MOTD (edit it without touching code). '' and no motd.txt = no MOTD.
+define('MOTD', '');
+define('MOTD_FILE', __DIR__ . '/motd.txt');
+// true = the MOTD must be accepted ("I agree") before someone can chat; asked again when the text changes.
+define('MOTD_MUST_ACCEPT', false);
 
 // ---- privacy / limits config (tune to taste) --------------------------------
 define('MSG_MAX_LEN', 2000);          // longest message accepted
@@ -62,7 +68,7 @@ try {
         last_active INTEGER NOT NULL
     )');
     // columns added by the privacy/API update (safe to run repeatedly)
-    foreach ([['away','INTEGER DEFAULT 0'], ['token','TEXT'], ['rate_start','INTEGER DEFAULT 0'], ['rate_count','INTEGER DEFAULT 0']] as $col) {
+    foreach ([['away','INTEGER DEFAULT 0'], ['token','TEXT'], ['rate_start','INTEGER DEFAULT 0'], ['rate_count','INTEGER DEFAULT 0'], ['motd_ok','TEXT DEFAULT \'\'']] as $col) {
         $have = false; $ti = $db->query("PRAGMA table_info(users)");
         while ($r = $ti->fetchArray(SQLITE3_ASSOC)) if ($r['name'] === $col[0]) { $have = true; break; }
         if (!$have) $db->exec("ALTER TABLE users ADD COLUMN {$col[0]} {$col[1]}");
@@ -82,6 +88,10 @@ try {
     $have = false; $ti = $db->query("PRAGMA table_info(channels)");
     while ($r = $ti->fetchArray(SQLITE3_ASSOC)) if ($r['name'] === 'pass_hash') { $have = true; break; }
     if (!$have) $db->exec("ALTER TABLE channels ADD COLUMN pass_hash TEXT DEFAULT ''");
+    // 'join_key' (channel password needed to join) - added by the channel-password update
+    $have = false; $ti = $db->query("PRAGMA table_info(channels)");
+    while ($r = $ti->fetchArray(SQLITE3_ASSOC)) if ($r['name'] === 'join_key') { $have = true; break; }
+    if (!$have) $db->exec("ALTER TABLE channels ADD COLUMN join_key TEXT DEFAULT ''");
     
     $db->exec('CREATE TABLE IF NOT EXISTS channel_members (
         channel_id INTEGER NOT NULL,
@@ -244,6 +254,26 @@ function apiUserId() {
 function wipePrivateMessages($db, $userId) {
     $db->exec('DELETE FROM messages WHERE channel_id IS NULL AND (from_user = ' . (int)$userId . ' OR to_user = ' . (int)$userId . ')');
 }
+// a password-protected channel can only be read by its members (messages, nick list, activity)
+function lockedOut($channel, $userId) {
+    return $channel && ($channel['join_key'] ?? '') !== '' && !isMember($channel['id'], $userId);
+}
+// everything tied to the PERSON using a nick (not the nick): private messages and the MOTD acceptance
+function forgetPreviousPerson($db, $userId) {
+    wipePrivateMessages($db, $userId);
+    $db->exec("UPDATE users SET motd_ok = '' WHERE id = " . (int)$userId);
+}
+function motdText() {
+    if (is_readable(MOTD_FILE)) { $t = trim((string)file_get_contents(MOTD_FILE)); if ($t !== '') return $t; }
+    return trim(MOTD);
+}
+function motdHash() { $t = motdText(); return $t === '' ? '' : sha1($t); }
+// true when this user still has to accept the current MOTD
+function motdPending($user) {
+    if (!MOTD_MUST_ACCEPT || !$user) return false;
+    $h = motdHash();
+    return $h !== '' && ($user['motd_ok'] ?? '') !== $h;
+}
 // online = active in the last 60 seconds (the same rule the timeout uses)
 function isOnline($user) { return $user && (int)$user['last_active'] > time() - 60; }
 
@@ -271,7 +301,7 @@ function cleanupStaleUsers($db, $timeoutSeconds = 60) {
         $stmt3->bindValue(1, $userId, SQLITE3_INTEGER);
         $stmt3->execute();
         
-        wipePrivateMessages($db, $userId);
+        forgetPreviousPerson($db, $userId);
         // Mark user as fully inactive (set last_active to 0 so we don't re-process)
         $stmt4 = $db->prepare('UPDATE users SET last_active = 0 WHERE id = ?');
         $stmt4->bindValue(1, $userId, SQLITE3_INTEGER);
@@ -305,7 +335,7 @@ switch ($action) {
             }
             // User timed out or quit — reactivate their account (without the previous person's private messages)
             $userId = $existingUser['id'];
-            wipePrivateMessages($db, $userId);
+            forgetPreviousPerson($db, $userId);
             $stmt = $db->prepare('UPDATE users SET last_active = ? WHERE id = ?');
             $stmt->bindValue(1, time(), SQLITE3_INTEGER);
             $stmt->bindValue(2, $userId, SQLITE3_INTEGER);
@@ -340,8 +370,18 @@ switch ($action) {
         } else {
             unset($_SESSION['active_channel']);
         }
+        $me = getUser($userId);
         respond(['success' => true, 'user_id' => $userId, 'nick' => $nick, 'token' => $token,
-                 'default_channel' => DEFAULT_CHANNEL, 'joined_default' => (bool)$lobby]);
+                 'default_channel' => DEFAULT_CHANNEL, 'joined_default' => (bool)$lobby,
+                 'motd' => motdText(), 'motd_must_accept' => MOTD_MUST_ACCEPT && motdText() !== '', 'motd_pending' => motdPending($me)]);
+        break;
+
+    case 'accept_motd':
+        $userId = getCurrentUserId();
+        if (!$userId) respond(['error' => 'Not logged in']);
+        $st = $db->prepare('UPDATE users SET motd_ok = ? WHERE id = ?');
+        $st->bindValue(1, motdHash(), SQLITE3_TEXT); $st->bindValue(2, $userId, SQLITE3_INTEGER); $st->execute();
+        respond(['success' => true]);
         break;
     
     case 'logout':
@@ -355,7 +395,7 @@ switch ($action) {
                 systemMessage($row['channel_id'], $user['nick'] . ' has quit');
             }
             $db->exec("DELETE FROM channel_members WHERE user_id = $userId");
-            wipePrivateMessages($db, $userId);
+            forgetPreviousPerson($db, $userId);
             // fully logged out: the nick is free again at once and the API token stops working
             $db->exec("UPDATE users SET last_active = 0, token = NULL WHERE id = " . (int)$userId);
         }
@@ -407,7 +447,8 @@ switch ($action) {
             'channels' => $channels,
             'active_channel' => $_SESSION['active_channel'] ?? ($channels[0]['name'] ?? DEFAULT_CHANNEL),
             'unread_pms' => $pms,
-            'max_id' => (int)$db->querySingle('SELECT MAX(id) FROM messages')   // newest message id anywhere (bots start from here)
+            'max_id' => (int)$db->querySingle('SELECT MAX(id) FROM messages'),  // newest message id anywhere (bots start from here)
+            'motd_pending' => motdPending($user), 'motd' => motdPending($user) ? motdText() : '',
         ]);
         break;
     
@@ -476,6 +517,7 @@ switch ($action) {
         } else {
             $channel = getChannel($channelName);
             if (!$channel) respond(['error' => 'Channel not found']);
+            if (lockedOut($channel, $userId)) respond(['error' => 'You are not in ' . $channel['name']]);
             
             $stmt = $db->prepare('SELECT m.*, u.nick as from_nick, u.color as from_color 
                 FROM messages m 
@@ -499,6 +541,7 @@ switch ($action) {
         $channelName = $_POST['channel'] ?? '';
         $channel = getChannel($channelName);
         if (!$channel) respond(['error' => 'Channel not found']);
+        if (lockedOut($channel, $userId)) respond(['error' => 'You are not in ' . $channel['name']]);
         
         $stmt = $db->prepare('SELECT u.id, u.nick, u.color, u.away, cm.mode FROM users u JOIN channel_members cm ON cm.user_id = u.id WHERE cm.channel_id = ? ORDER BY u.nick');
         $stmt->bindValue(1, $channel['id'], SQLITE3_INTEGER);
@@ -523,6 +566,8 @@ switch ($action) {
         $st = $db->prepare('UPDATE users SET rate_start = ?, rate_count = ? WHERE id = ?');
         $st->bindValue(1, $ws, SQLITE3_INTEGER); $st->bindValue(2, $rc + 1, SQLITE3_INTEGER); $st->bindValue(3, $userId, SQLITE3_INTEGER); $st->execute();
         
+        if (motdPending(getUser($userId)))
+            respond(['error' => 'Please read and accept the message of the day first', 'motd_required' => true, 'motd' => motdText()]);
         // with an explicit "channel" (bot messages) the text is always plain text, never a /command,
         // so e.g. "!echo /quit" can't make someone's bot run /quit
         if (substr($text, 0, 1) === '/' && trim($_POST['channel'] ?? '') === '') {
@@ -561,6 +606,7 @@ switch ($action) {
         if (!$userId) respond(['error' => 'Not logged in']);
         $channel = getChannel($_POST['channel'] ?? '');
         if (!$channel) respond(['error' => 'Channel not found']);
+        if (lockedOut($channel, $userId)) respond(['error' => 'You are not in ' . $channel['name']]);
         $st = $db->prepare('SELECT MAX(id) AS last_id, MAX(timestamp) AS last_ts, COUNT(*) AS count FROM messages WHERE channel_id = ?');
         $st->bindValue(1, $channel['id'], SQLITE3_INTEGER);
         $r = $st->execute()->fetchArray(SQLITE3_ASSOC);
@@ -583,8 +629,9 @@ function handleCommand($userId, $text) {
     
     switch ($cmd) {
         case 'join':
-            if (!$arg1) return ['error' => 'Usage: /join #channel'];
+            if (!$arg1) return ['error' => 'Usage: /join #channel [password]'];
             $name = strtolower($arg1);
+            $joinPass = $rest;                                        // optional channel password
             if (substr($name, 0, 1) !== '#') $name = '#' . $name;
             $channel = getChannel($name);
             $justCreated = false;
@@ -597,6 +644,16 @@ function handleCommand($userId, $text) {
                 $channel = getChannel($name);
                 $justCreated = true;
                 systemMessage($channel['id'], "Channel $name created by " . $user['nick']);
+                if ($joinPass !== '' && $name !== DEFAULT_CHANNEL) {        // "/join #new secret" creates it with that password
+                    $st = $db->prepare('UPDATE channels SET join_key = ? WHERE id = ?');
+                    $st->bindValue(1, password_hash($joinPass, PASSWORD_DEFAULT), SQLITE3_TEXT); $st->bindValue(2, $channel['id'], SQLITE3_INTEGER); $st->execute();
+                    $channel = getChannel($name);
+                    systemMessage($channel['id'], "$name is password protected");
+                }
+            }
+            if (!isMember($channel['id'], $userId) && !$justCreated && ($channel['join_key'] ?? '') !== '') {
+                if ($joinPass === '') return ['error' => $channel['name'] . ' needs a password: /join ' . $channel['name'] . ' password', 'needs_password' => $channel['name']];
+                if (!password_verify($joinPass, $channel['join_key'])) return ['error' => 'Wrong password for ' . $channel['name'], 'needs_password' => $channel['name']];
             }
             if (!isMember($channel['id'], $userId)) {
                 // the person who creates a channel becomes its operator (so /topic, /kick, /op work)
@@ -751,11 +808,52 @@ function handleCommand($userId, $text) {
             if (!$channel) return ['error' => 'Not in a channel'];
             addMessage($channel['id'], $userId, null, 'action', $allArgs);
             return ['success' => true];
+        case 'whois':
+            if (!$arg1) return ['error' => 'Usage: /whois nick'];
+            $who = getUserByNick($arg1);
+            if (!$who || !isOnline($who)) return ['success' => true, 'list' => [$arg1 . ' is not online']];
+            // channels they are in - password-protected channels are never shown
+            $stmt = $db->prepare("SELECT c.name FROM channels c JOIN channel_members cm ON cm.channel_id = c.id WHERE cm.user_id = ? AND COALESCE(c.join_key, '') = '' ORDER BY c.name");
+            $stmt->bindValue(1, $who['id'], SQLITE3_INTEGER);
+            $res = $stmt->execute();
+            $chans = [];
+            while ($r = $res->fetchArray(SQLITE3_ASSOC)) $chans[] = $r['name'];
+            return ['success' => true, 'list' => [
+                $who['nick'] . ' is online' . ((int)$who['away'] ? ' (away)' : ''),
+                'Channels: ' . ($chans ? implode(' ', $chans) : '(none visible)'),
+            ]];
+        case 'key':
+            // /key [#channel] password  - set the channel password (ops only)
+            // /key [#channel] off       - remove it
+            $kChan = (strpos($arg1, '#') === 0) ? strtolower($arg1) : $activeChannel;
+            $kPass = (strpos($arg1, '#') === 0) ? $rest : $allArgs;
+            if (strpos($kChan, '@pm_') === 0 || $kChan === '') return ['error' => 'Usage: /key #channel password   (or: /key #channel off)'];
+            $channel = getChannel($kChan);
+            if (!$channel) return ['error' => 'Channel not found'];
+            if ($channel['name'] === DEFAULT_CHANNEL) return ['error' => 'The default channel ' . DEFAULT_CHANNEL . ' cannot have a password (everyone joins it on login)'];
+            if (getMemberMode($channel['id'], $userId) !== 'o') return ['error' => 'Only operators can set a channel password'];
+            if ($kPass === '') return ['error' => 'Usage: /key ' . $channel['name'] . ' password   (or: /key ' . $channel['name'] . ' off)'];
+            $off = strtolower($kPass) === 'off';
+            $st = $db->prepare('UPDATE channels SET join_key = ? WHERE id = ?');
+            $st->bindValue(1, $off ? '' : password_hash($kPass, PASSWORD_DEFAULT), SQLITE3_TEXT); $st->bindValue(2, $channel['id'], SQLITE3_INTEGER); $st->execute();
+            systemMessage($channel['id'], $user['nick'] . ($off ? ' removed the channel password' : ' set a channel password'));
+            return ['success' => true];
+        case 'clear':
+            // /clear [#channel] - delete the channel's message history for everyone (ops only)
+            $cChan = $arg1 !== '' ? strtolower($arg1) : $activeChannel;
+            if (strpos($cChan, '@pm_') === 0 || $cChan === '') return ['error' => 'Usage: /clear #channel'];
+            $channel = getChannel($cChan);
+            if (!$channel) return ['error' => 'Channel not found'];
+            if (getMemberMode($channel['id'], $userId) !== 'o') return ['error' => 'Only operators can clear the channel history'];
+            $db->exec('DELETE FROM messages WHERE channel_id = ' . (int)$channel['id']);
+            // a 'clear' message tells every client to empty its view of this channel
+            addMessage($channel['id'], null, null, 'clear', 'Channel history cleared by ' . $user['nick']);
+            return ['success' => true];
         case 'list':
-            $result = $db->query('SELECT c.name, c.topic, c.registered, COUNT(cm.user_id) AS users FROM channels c LEFT JOIN channel_members cm ON cm.channel_id = c.id GROUP BY c.id ORDER BY c.name');
+            $result = $db->query("SELECT c.name, c.topic, c.registered, COALESCE(c.join_key, '') <> '' AS keyed, COUNT(cm.user_id) AS users FROM channels c LEFT JOIN channel_members cm ON cm.channel_id = c.id GROUP BY c.id ORDER BY c.name");
             $lines = ['Channel List:'];
             while ($row = $result->fetchArray(SQLITE3_ASSOC)) {
-                $tag = $row['registered'] ? ' [registered]' : '';
+                $tag = ($row['registered'] ? ' [registered]' : '') . ($row['keyed'] ? ' [password]' : '');
                 $lines[] = $row['name'] . " (" . (int)$row['users'] . ")" . ($row['topic'] !== '' ? " - " . $row['topic'] : "") . $tag;
             }
             return ['success' => true, 'list' => $lines];
@@ -783,7 +881,7 @@ function handleCommand($userId, $text) {
         case 'help':
             return ['success' => true, 'list' => [
                 'Available Commands:',
-                '/join #channel       - Join or create a channel',
+                '/join #channel [pw]  - Join or create a channel (pw = its password, if it has one)',
                 '/part [#channel]     - Leave a channel',
                 '/nick newname        - Change nickname',
                 '/msg user message    - Private message (opens new tab)',
@@ -798,6 +896,9 @@ function handleCommand($userId, $text) {
                 '/devoice user        - Remove voice (ops only)',
                 '/me action           - Action message',
                 '/list                - List channels',
+                '/whois nick          - Is someone online, and which channels they are in',
+                '/key #chan pw|off    - Set / remove a channel password (ops only)',
+                '/clear [#chan]       - Delete the channel history for everyone (ops only)',
                 '/who                 - List users in channel',
                 '/quit [reason]       - Disconnect'
             ]];
@@ -817,6 +918,14 @@ function handleCommand($userId, $text) {
     body { font-family: 'Courier New', monospace; background: #1a1a2e; color: #eee; height: 100vh; overflow: hidden; }
     #login-screen { position: fixed; inset: 0; background: #1a1a2e; display: flex; align-items: center; justify-content: center; z-index: 1000; }
     #login-screen.hidden { display: none; }
+    #motd-modal { position: fixed; inset: 0; background: rgba(0,0,0,.65); display: none; align-items: center; justify-content: center; z-index: 2000; }
+    #motd-modal.show { display: flex; }
+    #motd-box { background: #16213e; border: 1px solid #0f3460; border-radius: 8px; padding: 22px 24px; width: min(560px, 92vw); max-height: 80vh; display: flex; flex-direction: column; gap: 14px; color: #e0e0e0; }
+    #motd-box h3 { margin: 0; color: #4ecca3; }
+    #motd-text { white-space: pre-wrap; overflow: auto; line-height: 1.45; }
+    #motd-buttons { display: flex; gap: 10px; justify-content: flex-end; }
+    #motd-buttons button { padding: 8px 16px; border-radius: 4px; border: 1px solid #0f3460; background: #0f3460; color: #e0e0e0; cursor: pointer; font: inherit; }
+    #motd-buttons button.primary { background: #4ecca3; color: #10202a; border-color: #4ecca3; }
     .login-box { background: #16213e; padding: 40px; border-radius: 12px; box-shadow: 0 8px 32px rgba(0,0,0,0.5); width: 400px; }
     .login-box h1 { color: #4ecca3; margin-bottom: 24px; font-size: 28px; }
     .login-box input { width: 100%; padding: 14px; background: #0f3460; border: 2px solid #4ecca3; border-radius: 6px; color: #eee; font-size: 16px; margin-bottom: 16px; }
@@ -858,6 +967,16 @@ function handleCommand($userId, $text) {
 </style>
 </head>
 <body>
+    <div id="motd-modal" role="dialog" aria-modal="true" aria-labelledby="motd-title">
+        <div id="motd-box">
+            <h3 id="motd-title">Message of the day</h3>
+            <div id="motd-text"></div>
+            <div id="motd-buttons">
+                <button id="motd-leave">Leave</button>
+                <button id="motd-agree" class="primary">I agree</button>
+            </div>
+        </div>
+    </div>
     <div id="login-screen">
         <div class="login-box">
             <h1>IRC Chat</h1>
@@ -939,6 +1058,34 @@ function handleCommand($userId, $text) {
         document.getElementById('login-btn').addEventListener('click', doLogin);
         document.getElementById('nick-input').addEventListener('keypress', (e) => { if (e.key === 'Enter') doLogin(); });
         
+        // ---- message of the day: lines at the top of the chat, or a dialog that must be accepted
+        let motdOpen = false;
+        function showMotdLines(text) {
+            const container = document.getElementById('messages-container');
+            text.split('\n').forEach((line, i) => {
+                const div = document.createElement('div');
+                div.className = 'message message-system';
+                div.textContent = (i === 0 ? '* MOTD: ' : '  ') + line;
+                container.appendChild(div);
+            });
+        }
+        function askMotd(text) {                 // resolves true = agreed, false = left
+            if (motdOpen) return Promise.resolve(false);
+            motdOpen = true;
+            document.getElementById('motd-text').textContent = text;
+            document.getElementById('motd-modal').classList.add('show');
+            return new Promise(resolve => {
+                const done = async (agree) => {
+                    document.getElementById('motd-modal').classList.remove('show');
+                    motdOpen = false;
+                    if (agree) { await apiRequest('accept_motd'); resolve(true); }
+                    else { await apiRequest('logout'); location.reload(); resolve(false); }
+                };
+                document.getElementById('motd-agree').onclick = () => done(true);
+                document.getElementById('motd-leave').onclick = () => done(false);
+            });
+        }
+
         async function doLogin() {
             const nick = document.getElementById('nick-input').value.trim();
             const errorEl = document.getElementById('login-error');
@@ -947,10 +1094,12 @@ function handleCommand($userId, $text) {
             const result = await apiRequest('login', { nick });
             if (result.error) { errorEl.textContent = result.error; return; }
             currentUser = result;
+            if (result.motd_pending && !(await askMotd(result.motd))) return;   // must accept before chatting
             document.getElementById('login-screen').classList.add('hidden');
             document.getElementById('chat-app').classList.add('active');
             document.getElementById('current-nick').textContent = result.nick;
-            startChat();
+            await startChat();
+            if (result.motd && !result.motd_must_accept) showMotdLines(result.motd);
         }
         
         document.getElementById('logout-btn').addEventListener('click', async () => {
@@ -966,6 +1115,7 @@ function handleCommand($userId, $text) {
         async function refreshState() {
             const state = await apiRequest('state');
             if (state.error) return;
+            if (state.motd_pending && !motdOpen) askMotd(state.motd);   // the MOTD changed: accept it again
             currentUser = state.user;
             channels = state.channels;
             if (!activeChannel) activeChannel = state.active_channel;
@@ -1148,7 +1298,11 @@ function handleCommand($userId, $text) {
             div.className = 'message';
             const time = `<span class="message-time">[${formatTime(msg.timestamp)}]</span>`;
             
-            if (msg.msg_type === 'system') {
+            if (msg.msg_type === 'clear') {             // an op cleared the channel history
+                document.getElementById('messages-container').innerHTML = '';
+                div.classList.add('message-system');
+                div.innerHTML = time + ' ' + escapeHtml(msg.content);
+            } else if (msg.msg_type === 'system') {
                 div.classList.add('message-system');
                 div.innerHTML = time + ' ' + escapeHtml(msg.content);
             } else if (msg.msg_type === 'action') {
@@ -1171,6 +1325,19 @@ function handleCommand($userId, $text) {
             return div;
         }
         
+        // up / down arrow: go through what you sent before (like a terminal)
+        let sentHistory = [], historyPos = 0, historyDraft = '';
+        document.getElementById('message-input').addEventListener('keydown', (e) => {
+            if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+            const input = e.target;
+            if (!sentHistory.length) return;
+            e.preventDefault();
+            if (historyPos === sentHistory.length) historyDraft = input.value;
+            historyPos = e.key === 'ArrowUp' ? Math.max(0, historyPos - 1) : Math.min(sentHistory.length, historyPos + 1);
+            input.value = historyPos === sentHistory.length ? historyDraft : sentHistory[historyPos];
+            input.setSelectionRange(input.value.length, input.value.length);
+        });
+
         document.getElementById('message-input').addEventListener('keypress', async (e) => {
             if (e.key === 'Enter') {
                 if (sending) return;
@@ -1178,9 +1345,13 @@ function handleCommand($userId, $text) {
                 const text = input.value.trim();
                 if (!text) { input.value = ''; return; }
                 sending = true; input.value = '';
+                if (sentHistory[sentHistory.length - 1] !== text) sentHistory.push(text);
+                if (sentHistory.length > 100) sentHistory.shift();
+                historyPos = sentHistory.length;
                 let result;
                 try { result = await apiRequest('send', { text }); }
                 finally { sending = false; input.focus(); }
+                if (result.motd_required) { input.value = text; if (await askMotd(result.motd)) input.focus(); return; }
                 if (result.error) {
                     input.value = text;
                     const container = document.getElementById('messages-container');

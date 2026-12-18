@@ -38,6 +38,7 @@ public:
     QJsonObject setAway(bool away);
 
     QString lastError;
+    QJsonObject lastLogin;     // the server's answer to the last successful login (motd, default channel ...)
 private:
     QNetworkReply *startPost(const QString &action, const QJsonObject &params);
     QJsonObject parseReply(QNetworkReply *reply, bool timedOut);
