@@ -14,6 +14,18 @@ define('MOTD_FILE', __DIR__ . '/motd.txt');
 // true = the MOTD must be accepted ("I agree") before someone can chat; asked again when the text changes.
 define('MOTD_MUST_ACCEPT', false);
 
+// ---- follow mode: link several chat hosts so channels (and private messages) are shared ---------
+// Every linked host runs this same index.php. Give each one its own FOLLOW_NAME, the SAME FOLLOW_SECRET,
+// and list the OTHER hosts in FOLLOW_PEERS. Nothing to run in the background: hosts sync while the chat is
+// being used (cron optional: just open the page). People on other hosts show up as nick@hostname.
+define('FOLLOW_NAME', '');        // this host's short name, letters/digits/-/_ ('' = follow mode off)
+define('FOLLOW_SECRET', '');      // a long random string, the same on every linked host
+define('FOLLOW_PEERS', [          // the other hosts: name => URL of their index.php
+    // 'hostB' => 'https://b.example.com/chat/index.php',
+]);
+define('FOLLOW_CHANNELS', '*');   // '*' = every channel without a password, or e.g. '#lobby,#dev'
+define('FOLLOW_EVERY', 3);        // seconds between syncs with each host
+
 // ---- privacy / limits config (tune to taste) --------------------------------
 define('MSG_MAX_LEN', 2000);          // longest message accepted
 define('RATE_WINDOW', 10);            // seconds
@@ -68,7 +80,7 @@ try {
         last_active INTEGER NOT NULL
     )');
     // columns added by the privacy/API update (safe to run repeatedly)
-    foreach ([['away','INTEGER DEFAULT 0'], ['token','TEXT'], ['rate_start','INTEGER DEFAULT 0'], ['rate_count','INTEGER DEFAULT 0'], ['motd_ok','TEXT DEFAULT \'\'']] as $col) {
+    foreach ([['away','INTEGER DEFAULT 0'], ['token','TEXT'], ['rate_start','INTEGER DEFAULT 0'], ['rate_count','INTEGER DEFAULT 0'], ['motd_ok','TEXT DEFAULT \'\''], ['remote_host','TEXT DEFAULT \'\'']] as $col) {
         $have = false; $ti = $db->query("PRAGMA table_info(users)");
         while ($r = $ti->fetchArray(SQLITE3_ASSOC)) if ($r['name'] === $col[0]) { $have = true; break; }
         if (!$have) $db->exec("ALTER TABLE users ADD COLUMN {$col[0]} {$col[1]}");
@@ -92,6 +104,9 @@ try {
     $have = false; $ti = $db->query("PRAGMA table_info(channels)");
     while ($r = $ti->fetchArray(SQLITE3_ASSOC)) if ($r['name'] === 'join_key') { $have = true; break; }
     if (!$have) $db->exec("ALTER TABLE channels ADD COLUMN join_key TEXT DEFAULT ''");
+    // follow mode columns + state (safe to run repeatedly)
+    $cols = []; $ti = $db->query("PRAGMA table_info(channels)"); while ($r = $ti->fetchArray(SQLITE3_ASSOC)) $cols[] = $r['name'];
+    if (!in_array('topic_ts', $cols)) $db->exec("ALTER TABLE channels ADD COLUMN topic_ts INTEGER DEFAULT 0");
     
     $db->exec('CREATE TABLE IF NOT EXISTS channel_members (
         channel_id INTEGER NOT NULL,
@@ -110,6 +125,14 @@ try {
         content TEXT NOT NULL,
         timestamp INTEGER NOT NULL
     )');
+    $cols = []; $ti = $db->query("PRAGMA table_info(messages)"); while ($r = $ti->fetchArray(SQLITE3_ASSOC)) $cols[] = $r['name'];
+    if (!in_array('origin_host', $cols)) {
+        $db->exec("ALTER TABLE messages ADD COLUMN origin_host TEXT DEFAULT ''");   // '' = written on this host
+        $db->exec("ALTER TABLE messages ADD COLUMN origin_id INTEGER DEFAULT 0");   // its id on the host it came from
+    }
+    $db->exec("CREATE UNIQUE INDEX IF NOT EXISTS messages_origin ON messages(origin_host, origin_id) WHERE origin_host <> ''");
+    $db->exec('CREATE TABLE IF NOT EXISTS follow_state (peer TEXT PRIMARY KEY, last_id INTEGER DEFAULT 0, last_try INTEGER DEFAULT 0,
+        last_ok INTEGER DEFAULT 0, last_error TEXT DEFAULT \'\', imported INTEGER DEFAULT 0)');
     
     $stmt = $db->prepare('SELECT id FROM channels WHERE name = ?');
     $stmt->bindValue(1, DEFAULT_CHANNEL, SQLITE3_TEXT);
@@ -314,9 +337,253 @@ function systemMessage($channelId, $content) {
     return addMessage($channelId, null, null, 'system', $content);
 }
 
+// =====================================================================================================
+// FOLLOW MODE
+// Export: a peer asks "messages since id N" (signed with FOLLOW_SECRET); we answer with messages written
+// HERE (never ones we imported - so nothing loops) in linked channels, private messages for that peer's
+// users, who is online here and in which linked channels, and the channel topics. The answer is signed too.
+// Import: every FOLLOW_EVERY seconds (while the chat is used) we ask each peer the same. Each message
+// keeps its home host + id, so it is stored once however often it is fetched.
+// =====================================================================================================
+function followOn() { return FOLLOW_NAME !== '' && FOLLOW_SECRET !== '' && count(FOLLOW_PEERS) > 0; }
+function followSign($text) { return hash_hmac('sha256', $text, FOLLOW_SECRET); }
+function followLinkedName($name) {
+    if ($name === '' || $name[0] !== '#') return false;
+    if (FOLLOW_CHANNELS === '*') return true;
+    $list = array_map(function ($c) { return strtolower(trim($c)); }, explode(',', FOLLOW_CHANNELS));
+    return in_array(strtolower($name), $list, true);
+}
+// linked = listed in FOLLOW_CHANNELS and without a password (password channels never leave this host)
+function followLinked($channel) { return $channel && ($channel['join_key'] ?? '') === '' && followLinkedName($channel['name']); }
+// a user from another host: an account "nick@host" that can't log in here (logins can't contain @)
+function shadowUser($nick, $host) {
+    global $db;
+    $full = $nick . '@' . $host;
+    $u = getUserByNick($full);
+    if ($u) return $u;
+    $st = $db->prepare("INSERT INTO users (nick, color, last_active, remote_host) VALUES (?, ?, 0, ?)");
+    $st->bindValue(1, $full, SQLITE3_TEXT); $st->bindValue(2, generateColor($full), SQLITE3_TEXT); $st->bindValue(3, $host, SQLITE3_TEXT);
+    $st->execute();
+    return getUserByNick($full);
+}
+function followHttp($url, $post) {
+    if (function_exists('curl_init')) {
+        $ch = curl_init($url);
+        curl_setopt_array($ch, [CURLOPT_POST => true, CURLOPT_POSTFIELDS => http_build_query($post), CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_CONNECTTIMEOUT => 2, CURLOPT_TIMEOUT => 4, CURLOPT_FOLLOWLOCATION => false, CURLOPT_USERAGENT => 'chat-follow']);
+        $body = curl_exec($ch); $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE); $err = curl_error($ch); curl_close($ch);
+        return [$code, $body === false ? '' : $body, $err];
+    }
+    $ctx = stream_context_create(['http' => ['method' => 'POST', 'header' => "Content-Type: application/x-www-form-urlencoded\r\n",
+        'content' => http_build_query($post), 'timeout' => 4, 'ignore_errors' => true]]);
+    $body = @file_get_contents($url, false, $ctx);
+    $code = 0; foreach ($http_response_header ?? [] as $h) if (preg_match('#^HTTP/\S+ (\d+)#', $h, $m)) $code = (int)$m[1];
+    return [$code, $body === false ? '' : $body, $body === false ? 'connection failed' : ''];
+}
+// what a peer gets from us
+function followExport($peer, $since) {
+    global $db;
+    $out = []; $lastId = $since;
+    $st = $db->prepare("SELECT m.id, m.channel_id, m.msg_type, m.content, m.timestamp, u.nick AS from_nick, c.name AS channel,
+            c.join_key AS join_key, t.nick AS to_nick, t.remote_host AS to_host
+        FROM messages m JOIN users u ON u.id = m.from_user AND u.remote_host = ''
+        LEFT JOIN channels c ON c.id = m.channel_id LEFT JOIN users t ON t.id = m.to_user
+        WHERE m.id > ? AND m.origin_host = '' ORDER BY m.id LIMIT 500");
+    $st->bindValue(1, $since, SQLITE3_INTEGER);
+    $res = $st->execute();
+    while ($m = $res->fetchArray(SQLITE3_ASSOC)) {
+        $lastId = max($lastId, (int)$m['id']);
+        if (!in_array($m['msg_type'], ['msg', 'action', 'pm'], true)) continue;
+        $text = dec_body($m['content']);
+        if ($m['channel_id']) {
+            if (($m['join_key'] ?? '') !== '' || !followLinkedName((string)$m['channel'])) continue;
+            $out[] = ['id' => (int)$m['id'], 'kind' => 'chan', 'channel' => $m['channel'], 'from' => $m['from_nick'],
+                      'type' => $m['msg_type'], 'text' => $text, 'ts' => (int)$m['timestamp']];
+        } elseif ($m['to_host'] === $peer) {           // a private message for someone on that host
+            $out[] = ['id' => (int)$m['id'], 'kind' => 'pm', 'to' => substr($m['to_nick'], 0, strrpos($m['to_nick'], '@')),
+                      'from' => $m['from_nick'], 'type' => $m['msg_type'] === 'action' ? 'action' : 'pm', 'text' => $text, 'ts' => (int)$m['timestamp']];
+        }
+    }
+    $presence = [];
+    $res = $db->query("SELECT id, nick, away FROM users WHERE remote_host = '' AND last_active > " . (time() - 60));
+    while ($u = $res->fetchArray(SQLITE3_ASSOC)) {
+        $chans = [];
+        $r2 = $db->query("SELECT c.name, c.join_key FROM channels c JOIN channel_members cm ON cm.channel_id = c.id WHERE cm.user_id = " . (int)$u['id']);
+        while ($c = $r2->fetchArray(SQLITE3_ASSOC)) if (($c['join_key'] ?? '') === '' && followLinkedName($c['name'])) $chans[] = $c['name'];
+        $presence[] = ['nick' => $u['nick'], 'away' => (int)$u['away'], 'channels' => $chans];
+    }
+    $topics = [];
+    $res = $db->query("SELECT name, topic, topic_ts, join_key FROM channels WHERE topic_ts > 0");
+    while ($c = $res->fetchArray(SQLITE3_ASSOC)) if (($c['join_key'] ?? '') === '' && followLinkedName($c['name']))
+        $topics[] = ['channel' => $c['name'], 'topic' => $c['topic'], 'ts' => (int)$c['topic_ts']];
+    return ['host' => FOLLOW_NAME, 'last_id' => $lastId, 'messages' => $out, 'presence' => $presence, 'topics' => $topics];
+}
+function followChannel($name) {                       // the local channel for a linked name (created if needed)
+    global $db;
+    $c = getChannel($name);
+    if (!$c) {
+        $st = $db->prepare('INSERT INTO channels (name, topic, created_by, created_at) VALUES (?, "", NULL, ?)');
+        $st->bindValue(1, $name, SQLITE3_TEXT); $st->bindValue(2, time(), SQLITE3_INTEGER); $st->execute();
+        $c = getChannel($name);
+    }
+    return followLinked($c) ? $c : null;
+}
+function followImport($peer, $d) {
+    global $db;
+    $n = 0;
+    foreach ($d['messages'] ?? [] as $m) {
+        $from = shadowUser((string)$m['from'], $peer);
+        if (($m['kind'] ?? '') === 'chan') {
+            if (!followLinkedName((string)$m['channel'])) continue;
+            $c = followChannel(strtolower((string)$m['channel']));
+            if (!$c) continue;
+            $chanId = $c['id']; $toId = null; $type = $m['type'] === 'action' ? 'action' : 'msg';
+        } else {                                       // private message for one of our users
+            $to = getUserByNick((string)$m['to']);
+            if (!$to || $to['remote_host'] !== '' || !isOnline($to)) continue;   // not kept for people who left
+            $chanId = null; $toId = $to['id']; $type = $m['type'] === 'action' ? 'action' : 'pm';
+        }
+        $st = $db->prepare('INSERT OR IGNORE INTO messages (channel_id, from_user, to_user, msg_type, content, timestamp, origin_host, origin_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+        $st->bindValue(1, $chanId, $chanId === null ? SQLITE3_NULL : SQLITE3_INTEGER);
+        $st->bindValue(2, $from['id'], SQLITE3_INTEGER);
+        $st->bindValue(3, $toId, $toId === null ? SQLITE3_NULL : SQLITE3_INTEGER);
+        $st->bindValue(4, $type, SQLITE3_TEXT);
+        $st->bindValue(5, enc_body(mb_substr((string)$m['text'], 0, MSG_MAX_LEN)), SQLITE3_TEXT);
+        $st->bindValue(6, (int)$m['ts'], SQLITE3_INTEGER);
+        $st->bindValue(7, $peer, SQLITE3_TEXT);
+        $st->bindValue(8, (int)$m['id'], SQLITE3_INTEGER);
+        $st->execute();
+        $n += $db->changes();
+    }
+    // presence: who is online on that host, and in which linked channels
+    $seen = [];
+    foreach ($d['presence'] ?? [] as $p) {
+        $u = shadowUser((string)$p['nick'], $peer);
+        $seen[$u['id']] = true;
+        $db->exec('UPDATE users SET last_active = ' . time() . ', away = ' . ((int)$p['away'] ? 1 : 0) . ' WHERE id = ' . (int)$u['id']);
+        $want = [];
+        foreach ($p['channels'] ?? [] as $name) {
+            if (!followLinkedName((string)$name)) continue;
+            $c = followChannel(strtolower((string)$name));
+            if ($c) $want[$c['id']] = $c['name'];
+        }
+        $have = [];
+        $r = $db->query('SELECT c.id, c.name FROM channels c JOIN channel_members cm ON cm.channel_id = c.id WHERE cm.user_id = ' . (int)$u['id']);
+        while ($row = $r->fetchArray(SQLITE3_ASSOC)) $have[$row['id']] = $row['name'];
+        foreach ($want as $cid => $name) if (!isset($have[$cid])) {
+            $db->exec('INSERT OR IGNORE INTO channel_members (channel_id, user_id, mode, joined_at) VALUES (' . (int)$cid . ', ' . (int)$u['id'] . ", '', " . time() . ')');
+            systemMessage($cid, $u['nick'] . ' has joined ' . $name);
+        }
+        foreach ($have as $cid => $name) if (!isset($want[$cid])) {
+            $db->exec('DELETE FROM channel_members WHERE channel_id = ' . (int)$cid . ' AND user_id = ' . (int)$u['id']);
+            systemMessage($cid, $u['nick'] . ' has left ' . $name);
+        }
+    }
+    // people from that host who are not online there any more
+    $st = $db->prepare("SELECT id, nick FROM users WHERE remote_host = ?");
+    $st->bindValue(1, $peer, SQLITE3_TEXT);
+    $r = $st->execute();
+    while ($u = $r->fetchArray(SQLITE3_ASSOC)) {
+        if (isset($seen[$u['id']])) continue;
+        $r2 = $db->query('SELECT channel_id FROM channel_members WHERE user_id = ' . (int)$u['id']);
+        $left = false;
+        while ($row = $r2->fetchArray(SQLITE3_ASSOC)) { systemMessage($row['channel_id'], $u['nick'] . ' has quit'); $left = true; }
+        if ($left) $db->exec('DELETE FROM channel_members WHERE user_id = ' . (int)$u['id']);
+        $db->exec('UPDATE users SET last_active = 0 WHERE id = ' . (int)$u['id']);
+    }
+    // topics: the newest change wins
+    foreach ($d['topics'] ?? [] as $t) {
+        $c = getChannel(strtolower((string)$t['channel']));
+        if (!followLinked($c) || (int)$t['ts'] <= (int)($c['topic_ts'] ?? 0)) continue;
+        $st = $db->prepare('UPDATE channels SET topic = ?, topic_ts = ? WHERE id = ?');
+        $st->bindValue(1, (string)$t['topic'], SQLITE3_TEXT); $st->bindValue(2, (int)$t['ts'], SQLITE3_INTEGER); $st->bindValue(3, $c['id'], SQLITE3_INTEGER);
+        $st->execute();
+        systemMessage($c['id'], 'Topic is now: ' . $t['topic'] . ' (changed on ' . $peer . ')');
+    }
+    removeEmptyChannels();
+    return $n;
+}
+function followDue() {
+    global $db;
+    if (!followOn()) return false;
+    $last = (int)$db->querySingle('SELECT MIN(last_try) FROM follow_state');
+    $count = (int)$db->querySingle('SELECT COUNT(*) FROM follow_state');
+    return $count < count(FOLLOW_PEERS) || time() - $last >= FOLLOW_EVERY;
+}
+// fetch from every peer that is due; one request at a time does it (lock), the others just carry on
+function followSync($force = false) {
+    global $db;
+    if (!followOn()) return [];
+    $lock = @fopen(DB_FILE . '.follow.lock', 'c');
+    if (!$lock || !flock($lock, LOCK_EX | LOCK_NB)) return [];
+    $report = [];
+    foreach (FOLLOW_PEERS as $peer => $url) {
+        $st = $db->prepare('SELECT * FROM follow_state WHERE peer = ?'); $st->bindValue(1, $peer, SQLITE3_TEXT);
+        $row = $st->execute()->fetchArray(SQLITE3_ASSOC);
+        if (!$row) { $ins = $db->prepare('INSERT INTO follow_state (peer) VALUES (?)'); $ins->bindValue(1, $peer, SQLITE3_TEXT); $ins->execute(); $row = ['last_id' => 0, 'last_try' => 0]; }
+        $every = ($row['last_error'] ?? '') !== '' ? max(FOLLOW_EVERY, 20) : FOLLOW_EVERY;   // a host that is down: retry every 20 s
+        if (!$force && time() - (int)$row['last_try'] < $every) continue;
+        $upd = $db->prepare('UPDATE follow_state SET last_try = ? WHERE peer = ?'); $upd->bindValue(1, time(), SQLITE3_INTEGER); $upd->bindValue(2, $peer, SQLITE3_TEXT); $upd->execute();
+        $since = (int)$row['last_id']; $ts = time();
+        list($code, $body, $err) = followHttp($url, ['action' => 'follow_pull', 'host' => FOLLOW_NAME, 'since' => $since, 'ts' => $ts,
+                                                      'sig' => followSign('pull|' . FOLLOW_NAME . '|' . $since . '|' . $ts)]);
+        $o = json_decode($body, true);
+        $problem = '';
+        if ($code !== 200) $problem = $err !== '' ? $err : ('HTTP ' . $code . ' ' . substr(strip_tags((string)$body), 0, 80));
+        elseif (!is_array($o) || !isset($o['data'], $o['sig']) || !hash_equals(followSign((string)$o['data']), (string)$o['sig'])) $problem = 'bad or unsigned answer (check FOLLOW_SECRET)';
+        if ($problem !== '') {
+            $upd = $db->prepare('UPDATE follow_state SET last_error = ? WHERE peer = ?'); $upd->bindValue(1, $problem, SQLITE3_TEXT); $upd->bindValue(2, $peer, SQLITE3_TEXT); $upd->execute();
+            $report[$peer] = $problem;
+            continue;
+        }
+        $d = json_decode($o['data'], true);
+        $n = followImport($peer, $d);
+        $upd = $db->prepare("UPDATE follow_state SET last_id = ?, last_ok = ?, last_error = '', imported = imported + ? WHERE peer = ?");
+        $upd->bindValue(1, max($since, (int)($d['last_id'] ?? $since)), SQLITE3_INTEGER); $upd->bindValue(2, time(), SQLITE3_INTEGER);
+        $upd->bindValue(3, $n, SQLITE3_INTEGER); $upd->bindValue(4, $peer, SQLITE3_TEXT); $upd->execute();
+        $report[$peer] = 'ok, ' . $n . ' new';
+    }
+    flock($lock, LOCK_UN); fclose($lock);
+    return $report;
+}
+
+// status page: index.php?follow_status=1&key=<FOLLOW_SECRET>  (add &sync=1 to sync right now)
+if (isset($_GET['follow_status'])) {
+    if (!followOn() || !hash_equals(FOLLOW_SECRET, (string)($_GET['key'] ?? ''))) { http_response_code(404); exit('Not found'); }
+    $sync = isset($_GET['sync']) ? followSync(true) : [];
+    header('Content-Type: text/html; charset=utf-8');
+    echo '<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Follow status</title>',
+         '<style>body{font:14px system-ui,sans-serif;background:#1a1a2e;color:#e0e0e0;padding:20px}table{border-collapse:collapse;width:100%;max-width:900px}',
+         'td,th{border-bottom:1px solid #0f3460;padding:8px;text-align:left}th{color:#4ecca3}.err{color:#ff6b6b}.ok{color:#4ecca3}a{color:#4ecca3}</style></head><body>',
+         '<h2>Follow mode - this host: ', htmlspecialchars(FOLLOW_NAME), '</h2>',
+         '<p>Linked channels: ', htmlspecialchars(FOLLOW_CHANNELS === '*' ? 'all channels without a password' : FOLLOW_CHANNELS),
+         ' &middot; sync every ', (int)FOLLOW_EVERY, ' s while the chat is used &middot; <a href="?follow_status=1&amp;key=', urlencode(FOLLOW_SECRET), '&amp;sync=1">Sync now</a></p>',
+         '<table><tr><th>Host</th><th>URL</th><th>Last good sync</th><th>Status</th><th>Messages imported</th></tr>';
+    foreach (FOLLOW_PEERS as $peer => $url) {
+        $st = $db->prepare('SELECT * FROM follow_state WHERE peer = ?'); $st->bindValue(1, $peer, SQLITE3_TEXT);
+        $r = $st->execute()->fetchArray(SQLITE3_ASSOC) ?: ['last_ok' => 0, 'last_error' => '', 'imported' => 0];
+        $ago = $r['last_ok'] ? (time() - (int)$r['last_ok']) . ' s ago' : 'never';
+        echo '<tr><td>', htmlspecialchars($peer), '</td><td>', htmlspecialchars($url), '</td><td>', $ago, '</td><td class="',
+             $r['last_error'] !== '' ? 'err">' . htmlspecialchars($r['last_error']) : 'ok">ok', '</td><td>', (int)$r['imported'], '</td></tr>';
+    }
+    echo '</table>';
+    if ($sync) { echo '<p>Sync now: '; foreach ($sync as $k => $v) echo htmlspecialchars("$k: $v") . ' &middot; '; echo '</p>'; }
+    echo '</body></html>';
+    exit;
+}
+
 $action = $_POST['action'] ?? '';
 
 switch ($action) {
+    case 'follow_pull':                               // another host fetching from us (see FOLLOW MODE above)
+        if (!followOn()) { http_response_code(404); respond(['error' => 'follow mode is off']); }
+        $fHost = (string)($_POST['host'] ?? ''); $fSince = (int)($_POST['since'] ?? 0); $fTs = (int)($_POST['ts'] ?? 0);
+        if (!array_key_exists($fHost, FOLLOW_PEERS) || abs(time() - $fTs) > 300
+            || !hash_equals(followSign('pull|' . $fHost . '|' . $fSince . '|' . $fTs), (string)($_POST['sig'] ?? ''))) {
+            http_response_code(403); respond(['error' => 'not allowed']);
+        }
+        $data = json_encode(followExport($fHost, $fSince));
+        respond(['data' => $data, 'sig' => followSign($data)]);
     case 'login':
         $nick = trim($_POST['nick'] ?? '');
         if (!preg_match('/^[A-Za-z0-9_\-\[\]\\^{}|`]{1,20}$/', $nick)) {
@@ -407,6 +674,11 @@ switch ($action) {
         $userId = getCurrentUserId();
         if (!$userId) respond(['error' => 'Not logged in']);
         
+        // follow mode: fetch from the other hosts when due (after this answer is sent, where PHP allows it)
+        if (followDue()) register_shutdown_function(function () {
+            if (function_exists('fastcgi_finish_request')) fastcgi_finish_request();
+            followSync();
+        });
         // Clean up stale/timed-out users on every poll + prune old messages for privacy
         cleanupStaleUsers($db, 60);
         pruneMessages();
@@ -722,9 +994,10 @@ function handleCommand($userId, $text) {
             if (!$channel) return ['error' => 'Not in a channel'];
             if ($allArgs === '') return ['success' => true, 'topic' => $channel['topic']];
             if (getMemberMode($channel['id'], $userId) !== 'o') return ['error' => 'Only operators can change topic'];
-            $stmt = $db->prepare('UPDATE channels SET topic = ? WHERE id = ?');
+            $stmt = $db->prepare('UPDATE channels SET topic = ?, topic_ts = ? WHERE id = ?');
             $stmt->bindValue(1, $allArgs, SQLITE3_TEXT);
-            $stmt->bindValue(2, $channel['id'], SQLITE3_INTEGER);
+            $stmt->bindValue(3, $channel['id'], SQLITE3_INTEGER);
+            $stmt->bindValue(2, time(), SQLITE3_INTEGER);
             $stmt->execute();
             systemMessage($channel['id'], $user['nick'] . " changed topic to: $allArgs");
             return ['success' => true];
@@ -735,6 +1008,7 @@ function handleCommand($userId, $text) {
             if (!$channel || getMemberMode($channel['id'], $userId) !== 'o') return ['error' => 'Only operators can kick users'];
             $victim = getUserByNick($arg1);
             if (!$victim || !isMember($channel['id'], $victim['id'])) return ['error' => 'User not in channel'];
+            if (($victim['remote_host'] ?? '') !== '') return ['error' => $victim['nick'] . ' is on another host - ops there can kick them'];
             if ($victim['id'] == $userId) return ['error' => 'Cannot kick yourself'];
             $stmt = $db->prepare('DELETE FROM channel_members WHERE channel_id = ? AND user_id = ?');
             $stmt->bindValue(1, $channel['id'], SQLITE3_INTEGER);
@@ -884,7 +1158,7 @@ function handleCommand($userId, $text) {
                 '/join #channel [pw]  - Join or create a channel (pw = its password, if it has one)',
                 '/part [#channel]     - Leave a channel',
                 '/nick newname        - Change nickname',
-                '/msg user message    - Private message (opens new tab)',
+                '/msg user message    - Private message (opens new tab); user@host for someone on a linked host',
                 '/topic [new topic]   - Change topic (ops only)',
                 '/register <pass>     - Register + set recovery password (ops only)',
                 '/identify <pass>     - Reclaim op in a registered channel',
