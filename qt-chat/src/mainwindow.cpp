@@ -103,35 +103,53 @@ bool MainWindow::loadStyleSheet(const QString &sheet_name) {
     return true;
 }
 
-QStringList MainWindow::themeDirs() {
+  QStringList MainWindow::themeDirs() {
     QDir app(QApplication::applicationDirPath());
     return { app.filePath("themes"), app.filePath("styles") };
 }
 
+#include <qdiriterator.h>
 // Fills the Theme dropdown: "System default" + every *.qss in the theme folders (sorted by name),
 // plus the currently saved stylesheet if it lives somewhere else. Selects the one in use.
-void MainWindow::scanThemes() {
-    QComboBox *box = ui->themeBox;
-    QSettings s;
-    QString current = s.value("stylesheet").toString();
-    bool was = box->blockSignals(true);
-    box->clear();
-    box->addItem("System default", QString());
-    QStringList seen;
-    for (const QString &dir : themeDirs()) {
-        for (const QFileInfo &fi : QDir(dir).entryInfoList({"*.qss"}, QDir::Files | QDir::Readable, QDir::Name)) {
-            QString path = fi.absoluteFilePath();
-            if (seen.contains(path)) continue;
-            seen << path;
-            box->addItem(fi.completeBaseName(), path);
-        }
-    }
-    if (!current.isEmpty() && !seen.contains(QFileInfo(current).absoluteFilePath()) && QFileInfo::exists(current))
-        box->addItem(QFileInfo(current).completeBaseName() + " (custom)", QFileInfo(current).absoluteFilePath());
-    int idx = current.isEmpty() ? 0 : box->findData(QFileInfo(current).absoluteFilePath());
-    box->setCurrentIndex(idx < 0 ? 0 : idx);
-    box->blockSignals(was);
-}
+  void MainWindow::scanThemes() {
+      QComboBox *box = ui->themeBox;
+      QSettings s;
+      QString current = s.value("stylesheet").toString();
+      bool was = box->blockSignals(true);
+      box->clear();
+      box->addItem("System default", QString());
+
+      QStringList seen;
+      QStringList validPaths;
+
+      for (const QString &dir : themeDirs()) {
+          // Use QDirIterator to scan subdirectories
+          QDirIterator it(dir, QStringList() << "*.qss", QDir::Files | QDir::Readable, QDirIterator::Subdirectories);
+          while (it.hasNext()) {
+              it.next();
+              QString path = it.filePath();
+              if (!seen.contains(path)) {
+                  seen << path;
+                  validPaths << path;
+              }
+          }
+      }
+
+      // Sort the paths alphabetically to match your original QDir::Name behavior
+      validPaths.sort();
+
+      for (const QString &path : validPaths) {
+          box->addItem(QFileInfo(path).completeBaseName(), path);
+      }
+
+      if (!current.isEmpty() && !seen.contains(QFileInfo(current).absoluteFilePath()) && QFileInfo::exists(current)) {
+          box->addItem(QFileInfo(current).completeBaseName() + " (custom)", QFileInfo(current).absoluteFilePath());
+      }
+
+      int idx = current.isEmpty() ? 0 : box->findData(QFileInfo(current).absoluteFilePath());
+      box->setCurrentIndex(idx < 0 ? 0 : idx);
+      box->blockSignals(was);
+  }
 
 void MainWindow::onThemeChosen(int index) {
     QString path = ui->themeBox->itemData(index).toString();

@@ -31,7 +31,7 @@ define('MSG_MAX_LEN', 2000);          // longest message accepted
 define('RATE_WINDOW', 10);            // seconds
 define('RATE_MAX', 12);               // max messages per window per user
 define('RETENTION_DAYS', 30);         // messages older than this are pruned (0 = keep forever)
-define('RETENTION_MAX_PER_CHANNEL', 5000); // hard cap of newest messages kept per channel (0 = no cap)
+define('RETENTION_MAX_PER_CHANNEL', 50); // hard cap of newest messages kept per channel (0 = no cap)
 define('REGISTER_EXPIRE_DAYS', 365); // registered channels with no activity for this long are removed (0 = never)
 // Encryption key file. Kept as a .php so that if it is ever requested over the web it just exits and
 // leaks nothing. Put it outside the web root if your setup allows (change KEY_FILE below).
